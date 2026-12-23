@@ -1,7 +1,7 @@
 //! 50 authentic, punchy Egyptian Arabic sweeping reactions for the interactive witch overlay.
 
 pub const IDLE_REACTIONS: &[&str] = &[
-    "لو الديسكتوب اتزحم ناديني بس",
+    "أنا الحجه، سيبلي الكراكيب دي",
     "واقفالك بالمكنسة وجاهزة للإشارة",
     "الدنيا نضيفة؟ أشك الصراحة!",
     "اضغط عليّا بس وانا أروّقلك الدنيا",
@@ -60,7 +60,7 @@ pub const SWEEP_UNDER_REACTIONS: &[&str] = &[
 ];
 
 pub const COMPLETED_REACTIONS: &[&str] = &[
-    "خلصنا يا فندم.. الدنيا بتبرق!",
+    "محدش شاف حاجة!",
     "تمام كده، كنستهم وخبيتهم زي الفل",
     "نضافة مية مية.. مش باين حاجة!",
     "أيوة بقى! كنسة تدرّس في الكتب",
@@ -68,7 +68,7 @@ pub const COMPLETED_REACTIONS: &[&str] = &[
 ];
 
 pub const DRAG_REACTIONS: &[&str] = &[
-    "بالراحة عليّا يا باشا هتوقعني!",
+    "براحة عليّا يا أستاذ!",
     "هتوديني فين؟ المكنسة هتتخبط!",
 ];
 

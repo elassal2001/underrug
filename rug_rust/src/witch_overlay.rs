@@ -385,6 +385,7 @@ fn decode_sprite_premul(bytes: &[u8], anchor_x: f32, anchor_y: f32) -> SpriteFra
 pub struct WitchOverlay {
     hwnd: HWND,
     visible: bool,
+    frost: crate::glass::Frost,
     mem_dc: HDC,
     dib_bitmap: HBITMAP,
     dib_bits: *mut u8,
@@ -500,6 +501,7 @@ impl WitchOverlay {
             Self {
                 hwnd,
                 visible: false,
+                frost: Default::default(),
                 mem_dc: dc,
                 dib_bitmap: bmp,
                 dib_bits: bits as *mut u8,
@@ -606,7 +608,12 @@ impl WitchOverlay {
             std::f32::consts::PI
         };
         let yaw_rate = 1.0 - (-12.5 * dt_c).exp();
-        self.visual_yaw += (target_yaw - self.visual_yaw) * yaw_rate;
+        let target_yaw=ctrl.view_yaw.unwrap_or(target_yaw);
+        let delta=target_yaw-self.visual_yaw;
+        self.visual_yaw+=delta.sin().atan2(delta.cos())*yaw_rate;
+        if ctrl.view_yaw.is_none() {
+            self.visual_yaw=target_yaw+(self.visual_yaw-target_yaw).sin().atan2((self.visual_yaw-target_yaw).cos());
+        }
 
         // Track horizontal velocity for subtle secondary dress-hem inertia
         let vx = if self.prev_witch_x.abs() > 0.1 {
@@ -623,7 +630,7 @@ impl WitchOverlay {
             let tilt_3d = vis.tilt_rad * if ctrl.facing_right { -1.0 } else { 1.0 };
             w3d.render_into_bgra(
                 buf,
-                ctrl.pose,
+                ctrl,
                 self.visual_yaw,
                 tilt_3d,
                 ctrl.bob_y + vis.lunge_y,
@@ -721,6 +728,24 @@ impl WitchOverlay {
             cancel_btn: None,
         };
         let is_waiting = ctrl.phase == BroomPhase::WaitingSelection;
+        // Keep the glass and its controls on the same monitor as the character.
+        let mut area = RECT {left:0,top:0,right:w,bottom:h};
+        unsafe {
+            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromPoint,MONITORINFO,MONITOR_DEFAULTTONEAREST};
+            let monitor=MonitorFromPoint(POINT{x:ctrl.witch_x as i32,y:ctrl.witch_y as i32},MONITOR_DEFAULTTONEAREST);
+            let mut info=MONITORINFO {cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+            if GetMonitorInfoW(monitor,&mut info).as_bool() {
+                area.left=(info.rcWork.left-win_x).max(0);
+                area.right=(info.rcWork.right-win_x).min(w);
+                area.top=(info.rcWork.top-win_y).max(0);
+                area.bottom=(info.rcWork.bottom-win_y).min(h);
+            }
+        }
+        let left_for=|width:i32| {
+            let lo=(area.left+5).min(w-width-4).max(0);
+            ((w-width)/2).clamp(lo,(area.right-width-5).max(lo))
+        };
+        let top_for=|y:i32|y.max(area.top+5).min(h-112);
 
         if let Some((full_speech, alpha, elapsed, rem)) = ctrl.active_speech_animated() {
             if alpha > 0.02 {
@@ -732,24 +757,17 @@ impl WitchOverlay {
                 let exit_t = ((0.45 - rem) / 0.45).clamp(0.0, 1.0);
                 let float_y = (ctrl.anim_time * 2.3).sin() * 1.8 - exit_t * exit_t * 7.0;
 
-                // Crisp RTL typewriter character reveal over the first ~0.58s
-                let total_chars = full_speech.chars().count();
-                let reveal_dur = (total_chars as f32 * 0.022).clamp(0.32, 0.68);
-                let shown_chars = if elapsed >= reveal_dur {
-                    total_chars
-                } else {
-                    let frac = 1.0 - (1.0 - elapsed / reveal_dur).powi(2);
-                    ((total_chars as f32 * frac).ceil() as usize).clamp(1, total_chars)
-                };
-                let visible_slice: String = full_speech.chars().take(shown_chars).collect();
+                // Shape the entire RTL string on every frame. Fade words
+                // in together to avoid changing Arabic letter connections.
+                let text_alpha=alpha*smoothstep(0.03,0.24,elapsed);
 
                 // Measure FULL text width at crisp 17px Medium so capsule stays steady & spacious
                 let measured_w = unsafe { measure_text_px(self.text_dc, full_speech, 17, 500) };
                 let bubble_w = (measured_w + 64).clamp(190, OVERLAY_W - 24);
                 let bubble_h = 46;
-                let bx0 = (w - bubble_w) / 2;
-                let base_y = if is_waiting { 6.0 } else { 52.0 };
-                let by0 = (base_y + spring_y + float_y).round() as i32;
+                let bx0 = left_for(bubble_w);
+                let base_y = if is_waiting { 6.0 } else { (WITCH_ANCHOR_Y-ctrl.sprite_height_px-76.).max(6.) };
+                let by0 = top_for((base_y + spring_y + float_y).round() as i32);
                 let bubble_r = RECT {
                     left: bx0,
                     top: by0,
@@ -757,6 +775,36 @@ impl WitchOverlay {
                     bottom: by0 + bubble_h,
                 };
 
+                // Reuse the text DIB before shaping. SRCCOPY intentionally
+                // omits CAPTUREBLT so our layered overlay is not requested.
+                // The only sampled rectangle is the visible speech bubble.
+                let frosted=unsafe {
+                    use windows::Win32::Graphics::Gdi::{GetDC,ReleaseDC,BitBlt,GdiFlush,SRCCOPY};
+                    let screen=GetDC(HWND::default());
+                    if screen.0.is_null() {false} else {
+                        let ok=BitBlt(self.text_dc,0,0,bubble_w,bubble_h,screen,win_x+bx0,win_y+by0,SRCCOPY).is_ok();
+                        let _=ReleaseDC(HWND::default(),screen);
+                        if ok && GdiFlush().as_bool() {
+                            let pixels=std::slice::from_raw_parts_mut(self.text_bits,(TEXT_SCRATCH_W*bubble_h*4) as usize);
+                            self.frost.sample(pixels,TEXT_SCRATCH_W as usize,bubble_w as usize,bubble_h as usize);
+                            pixels.fill(0);
+                            true
+                        } else {false}
+                    }
+                };
+                if frosted {
+                    let radius=bubble_h as f32*0.5;
+                    let cx=bubble_w as f32*0.5;
+                    for y in 0..bubble_h {
+                        for x in 0..bubble_w {
+                            let d=sd_round_rect(x as f32+0.5-cx,y as f32+0.5-radius,cx,radius,radius);
+                            if d>0. {continue}
+                            let [r,g,b]=self.frost.refract(x as f32+0.5,y as f32+0.5);
+                            let idx=(((by0+y)*w+bx0+x)*4) as usize;
+                            blend_premul(buf,idx,r,g,b,alpha*0.94*smoothstep(0.,-1.,d));
+                        }
+                    }
+                }
                 // Shimmer sweep fraction (0..1.4 once after appearing)
                 let shimmer_t = ((elapsed - 0.14) / 0.72).clamp(-0.5, 1.5);
                 draw_premul_glass_rect(
@@ -767,7 +815,7 @@ impl WitchOverlay {
                     23.0,
                     [252, 253, 255],
                     [236, 243, 254],
-                    0.86 * alpha,
+                    (if frosted {0.57} else {0.86}) * alpha,
                     0.95 * alpha,
                     [66, 133, 244],
                     0.30 * alpha,
@@ -776,7 +824,7 @@ impl WitchOverlay {
                 );
 
                 // Smooth premultiplied glass pointer tail (zero hard seam!)
-                let tail_cx = (w / 2) as f32;
+                let tail_cx = (w / 2).clamp(bubble_r.left+23,bubble_r.right-23) as f32;
                 for dy in 0..8 {
                     let half = 7.5 - dy as f32 * 0.92;
                     let ty = bubble_r.bottom - 1 + dy;
@@ -824,12 +872,12 @@ impl WitchOverlay {
                         buf,
                         w,
                         h,
-                        &visible_slice,
+                        full_speech,
                         text_r,
                         17,
                         500,
                         [12, 15, 22],
-                        alpha,
+                        text_alpha,
                     );
                 }
             }
@@ -839,8 +887,8 @@ impl WitchOverlay {
             let has_sel = ctrl.waiting_selected_count > 0;
             let pill_w = if has_sel { 228 } else { 306 };
             let pill_h = 38;
-            let px0 = (w - pill_w) / 2;
-            let py0 = 66;
+            let px0 = left_for(pill_w);
+            let py0 = top_for(6)+62;
             let pill_r = RECT {
                 left: px0,
                 top: py0,
@@ -1201,6 +1249,7 @@ unsafe fn blit_premul_text_mask(
     SelectObject(text_dc, old_f);
     let _ = DeleteObject(font);
 
+    let _ = windows::Win32::Graphics::Gdi::GdiFlush();
     let ir = ink_rgb[0] as f32;
     let ig = ink_rgb[1] as f32;
     let ib = ink_rgb[2] as f32;

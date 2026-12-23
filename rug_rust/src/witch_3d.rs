@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::broom::WitchPose;
+use crate::broom::{BroomController, BroomPhase, WitchPose};
 
 const MAX_JOINTS: usize = 128;
 
@@ -93,9 +93,24 @@ fn mat4_from_trs(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> Mat4 {
     let wy = w * y2;
     let wz = w * z2;
     [
-        [(1.0 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0.0],
-        [(xy - wz) * s[1], (1.0 - (xx + zz)) * s[1], (yz + wx) * s[1], 0.0],
-        [(xz + wy) * s[2], (yz - wx) * s[2], (1.0 - (xx + yy)) * s[2], 0.0],
+        [
+            (1.0 - (yy + zz)) * s[0],
+            (xy + wz) * s[0],
+            (xz - wy) * s[0],
+            0.0,
+        ],
+        [
+            (xy - wz) * s[1],
+            (1.0 - (xx + zz)) * s[1],
+            (yz + wx) * s[1],
+            0.0,
+        ],
+        [
+            (xz + wy) * s[2],
+            (yz - wx) * s[2],
+            (1.0 - (xx + yy)) * s[2],
+            0.0,
+        ],
         [t[0], t[1], t[2], 1.0],
     ]
 }
@@ -164,6 +179,7 @@ struct WitchUniforms {
     base_color_factor: [f32; 4],
     params: [f32; 4],
     shadow_offset: [f32; 4],
+    occlusion: [f32; 4],
     joints: [Mat4; MAX_JOINTS],
 }
 
@@ -214,6 +230,7 @@ pub struct Witch3dRenderer {
     queue: wgpu::Queue,
     color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
+    msaa: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
     readback: wgpu::Buffer,
 
@@ -233,6 +250,13 @@ pub struct Witch3dRenderer {
     norm_offset: [f32; 3],
     anim_clock: f32,
     active_clip: Option<usize>,
+    hagga: bool,
+    toe: Option<usize>,
+    calf: Option<usize>,
+    expression: [Option<usize>; 3],
+    previous_frame: Vec<Mat4>,
+    transition: Vec<Mat4>,
+    blend: f32,
 }
 
 pub fn discover_witch_glb_path() -> Option<PathBuf> {
@@ -258,17 +282,24 @@ pub fn discover_witch_glb_path() -> Option<PathBuf> {
 
 impl Witch3dRenderer {
     pub fn try_load(width: u32, height: u32) -> Option<Self> {
-        let path = discover_witch_glb_path()?;
-        Self::load_from_path(&path, width, height).ok()
+        Self::load(discover_witch_glb_path().as_deref(), width, height).ok()
     }
 
-    pub fn load_from_path(
-        path: &std::path::Path,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, String> {
-        let (doc, buffers, images) =
-            gltf::import(path).map_err(|e| format!("gltf import failed: {e}"))?;
+    pub fn load(path: Option<&std::path::Path>, width: u32, height: u32) -> Result<Self, String> {
+        let (doc, buffers, images) = match path {
+            Some(path) => gltf::import(path),
+            None => gltf::import_slice(include_bytes!("../assets/witch/hagga.glb")),
+        }
+        .map_err(|e| format!("gltf import failed: {e}"))?;
+        let hagga = path.is_none();
+        let joint = |name: &str| {
+            doc.nodes()
+                .find(|n| n.name() == Some(name))
+                .map(|n| n.index())
+        };
+        let toe = joint("Boot1");
+        let calf = joint("Calf1");
+        let expression = ["Eyelids", "Jaw", "Brow"].map(joint);
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
@@ -316,11 +347,37 @@ impl Witch3dRenderer {
             view_formats: &[],
         });
         let color_view = color_tex.create_view(&Default::default());
+        let samples = if [format, wgpu::TextureFormat::Depth32Float]
+            .iter()
+            .all(|&f| {
+                adapter
+                    .get_texture_format_features(f)
+                    .flags
+                    .sample_count_supported(4)
+            }) {
+            4
+        } else {
+            1
+        };
+        let msaa = (samples > 1).then(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Hagga MSAA"),
+                    size: tex_size,
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Witch3dDepth"),
             size: tex_size,
             mip_level_count: 1,
-            sample_count: 1,
+            sample_count: samples,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -378,6 +435,7 @@ impl Witch3dRenderer {
             base_color_factor: [1.0; 4],
             params: [0.0, 0.0, 1.0, 0.0],
             shadow_offset: [0.22, 0.28, 0.34, 0.0],
+            occlusion: [0.; 4],
             joints: [mat4_identity(); MAX_JOINTS],
         };
 
@@ -386,11 +444,20 @@ impl Witch3dRenderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
         // 1x1 white fallback texture
-        let white_bg = Self::upload_rgba_tex(&device, &queue, &tex_bgl, &sampler, 1, 1, &[255, 255, 255, 255]);
+        let white_bg = Self::upload_rgba_tex(
+            &device,
+            &queue,
+            &tex_bgl,
+            &sampler,
+            1,
+            1,
+            &[255, 255, 255, 255],
+        );
 
         let mut img_bgs: Vec<wgpu::BindGroup> = Vec::with_capacity(images.len());
         for im in &images {
@@ -563,7 +630,11 @@ impl Witch3dRenderer {
         let norm_scale = 1.0 / span_y;
         let center_x = (min_p[0] + max_p[0]) * 0.5;
         let center_z = (min_p[2] + max_p[2]) * 0.5;
-        let norm_offset = [-center_x * norm_scale, -min_p[1] * norm_scale, -center_z * norm_scale];
+        let norm_offset = [
+            -center_x * norm_scale,
+            -min_p[1] * norm_scale,
+            -center_z * norm_scale,
+        ];
 
         // Parse animation clips
         let mut clips = Vec::new();
@@ -614,7 +685,13 @@ impl Witch3dRenderer {
                 .iter()
                 .position(|c| keys.iter().any(|k| c.name_lower.contains(k)))
         };
-        let clip_idle = find_clip(&["idle", "stand", "breath"]).or_else(|| if !clips.is_empty() { Some(0) } else { None });
+        let clip_idle = find_clip(&["idle", "stand", "breath"]).or_else(|| {
+            if !clips.is_empty() {
+                Some(0)
+            } else {
+                None
+            }
+        });
         let clip_walk = find_clip(&["walk", "stride", "run", "move"]);
         let clip_sweep = find_clip(&["sweep", "clean", "mop", "brush"]);
         let clip_lift = find_clip(&["lift", "kick", "raise", "foot"]);
@@ -687,12 +764,15 @@ impl Witch3dRenderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                ..Default::default()
+            },
             multiview: None,
             cache: None,
         });
@@ -728,7 +808,10 @@ impl Witch3dRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                ..Default::default()
+            },
             multiview: None,
             cache: None,
         });
@@ -741,6 +824,7 @@ impl Witch3dRenderer {
             queue,
             color_tex,
             color_view,
+            msaa,
             depth_view,
             readback,
             pipeline_main,
@@ -757,6 +841,13 @@ impl Witch3dRenderer {
             norm_offset,
             anim_clock: 0.0,
             active_clip: clip_idle,
+            hagga,
+            toe,
+            calf,
+            expression,
+            previous_frame: Vec::new(),
+            transition: Vec::new(),
+            blend: 1.,
         })
     }
 
@@ -803,31 +894,45 @@ impl Witch3dRenderer {
             height: h,
             depth_or_array_layers: 1,
         };
+        // Small on-screen faces and woven cloth need prefiltered texels.
+        let levels = 1 + w.min(h).ilog2().min(6);
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Witch3dTex"),
             size,
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            size,
-        );
+        let mut pixels = image::RgbaImage::from_raw(w, h, rgba.to_vec()).unwrap();
+        for level in 0..levels {
+            let (mw, mh) = (w >> level, h >> level);
+            if level > 0 {
+                pixels =
+                    image::imageops::resize(&pixels, mw, mh, image::imageops::FilterType::Triangle);
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mw * 4),
+                    rows_per_image: Some(mh),
+                },
+                wgpu::Extent3d {
+                    width: mw,
+                    height: mh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let view = tex.create_view(&Default::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Witch3dTexBG"),
@@ -852,7 +957,7 @@ impl Witch3dRenderer {
         let mut ls: Vec<[f32; 3]> = self.nodes.iter().map(|nd| nd.base_s).collect();
 
         if let Some(ci) = clip_idx.and_then(|i| self.clips.get(i)) {
-            let ct = t % ci.duration;
+            let ct = t.clamp(0., ci.duration);
             for ch in &ci.channels {
                 if ch.node_idx >= n || ch.times.is_empty() {
                     continue;
@@ -886,9 +991,7 @@ impl Witch3dRenderer {
             }
         }
 
-        let locals: Vec<Mat4> = (0..n)
-            .map(|i| mat4_from_trs(lt[i], lr[i], ls[i]))
-            .collect();
+        let locals: Vec<Mat4> = (0..n).map(|i| mat4_from_trs(lt[i], lr[i], ls[i])).collect();
         let mut globals = vec![mat4_identity(); n];
         for i in 0..n {
             let mut m = locals[i];
@@ -929,13 +1032,14 @@ impl Witch3dRenderer {
     pub fn render_into_bgra(
         &mut self,
         dst_bgra: &mut [u8],
-        pose: WitchPose,
+        ctrl: &BroomController,
         yaw_rad: f32,
         tilt_rad: f32,
         bob_y_px: f32,
         target_height_px: f32,
         dt: f32,
     ) {
+        let pose = ctrl.pose;
         self.anim_clock += dt.clamp(0.002, 0.05);
         let desired_clip = match pose {
             WitchPose::Idle => self.clip_idle,
@@ -950,31 +1054,128 @@ impl Witch3dRenderer {
                 self.clip_under.or(self.clip_sweep).or(self.clip_idle)
             }
         };
+        let desired_clip = if ctrl.view_yaw.is_some() && self.hagga {
+            self.clips
+                .iter()
+                .position(|clip| clip.name_lower == "portrait")
+                .or(desired_clip)
+        } else {
+            desired_clip
+        };
         if desired_clip != self.active_clip {
+            self.transition.clone_from(&self.previous_frame);
+            self.blend = 0.;
             self.active_clip = desired_clip;
             self.anim_clock = 0.0;
         }
 
-        let globals = self.sample_globals(self.active_clip, self.anim_clock);
-
-        // Orthographic studio framing with feet resting near bottom anchor (y = 344 / 400)
-        let aspect = self.width as f32 / self.height.max(1) as f32;
-        let view_h = (self.height as f32 / target_height_px.max(80.0)) * 1.05;
+        let duration = desired_clip.map(|i| self.clips[i].duration).unwrap_or(1.);
+        let clock = match pose {
+            WitchPose::Idle => self.anim_clock % duration,
+            WitchPose::Walk1 | WitchPose::Walk2 | WitchPose::Walk3 | WitchPose::Walk4 => {
+                ctrl.stride * duration
+            }
+            WitchPose::Lift1 | WitchPose::Lift2 => ctrl.lift_fraction * duration,
+            _ => ctrl.stroke * duration,
+        };
+        let mut globals = self.sample_globals(desired_clip, clock);
+        // Blend the outgoing skeleton into the new pose during anticipation.
+        // Finish before the loaded part of the stroke.
+        self.blend = (self.blend + dt / 0.096).min(1.);
+        if self.blend < 1. {
+            let f = self.blend * self.blend * (3. - 2. * self.blend);
+            for (m, old) in globals.iter_mut().zip(&self.transition) {
+                for (v, p) in m.iter_mut().flatten().zip(old.iter().flatten()) {
+                    *v = *p + (*v - *p) * f;
+                }
+            }
+        }
+        self.previous_frame.clone_from(&globals);
+        let h = target_height_px.max(80.);
+        let aspect = self.width as f32 / self.height as f32;
+        let view_h = self.height as f32 / h;
         let half_w = view_h * aspect * 0.5;
-        let feet_frac_from_bottom = (self.height as f32 - 344.0) / self.height as f32;
-        let bottom = -view_h * feet_frac_from_bottom;
-        let top = bottom + view_h;
-        let view_proj = mat4_ortho(-half_w, half_w, bottom, top, -4.0, 4.0);
-
-        let bob_world = -bob_y_px / target_height_px.max(80.0);
-        let norm = mat4_mul(
-            mat4_translate(self.norm_offset[0], self.norm_offset[1], self.norm_offset[2]),
-            mat4_scale(self.norm_scale, self.norm_scale, self.norm_scale),
-        );
-        let model = mat4_mul(
-            mat4_translate(0.0, bob_world, 0.0),
-            mat4_mul(mat4_rot_y(yaw_rad), mat4_mul(mat4_rot_z(tilt_rad), norm)),
-        );
+        let bottom = -((self.height as f32 - 364.).min(56.)) / h;
+        let view_proj = mat4_ortho(-half_w, half_w, bottom, bottom + view_h, -4., 4.);
+        let mut clip = [0.; 4];
+        let model = if self.hagga {
+            let dir = ctrl.direction();
+            let t = ctrl.anim_time;
+            let blink = (1. - ((t % 3.65) - 2.56).abs() / 0.092).max(0.);
+            let talking = ctrl
+                .active_speech_animated()
+                .map_or(0., |(_, a, elapsed, _)| a * (elapsed * 14.).sin().abs());
+            let brow = if ctrl.is_hovered {
+                0.006
+            } else {
+                talking * 0.002
+            };
+            for (joint, dy) in self
+                .expression
+                .iter()
+                .zip([-0.010 * blink, -0.004 * talking, brow])
+            {
+                if let Some(j) = joint {
+                    globals[*j][3][1] += dy;
+                }
+            }
+            if let (Some((x, y)), Some(j)) = (ctrl.lip, self.toe) {
+                let dx = (x - ctrl.witch_x) * dir / h;
+                let dy = (ctrl.witch_y - y) / h;
+                // Sole follows the projected fabric, independent of the grounded leg.
+                let ankle = [dx - 0.093, dy + 0.006];
+                if let Some(calf) = self.calf {
+                    // The calf's local Y axis runs from knee to ankle.
+                    for k in 0..2 {
+                        globals[calf][1][k] = ankle[k] - globals[calf][3][k];
+                    }
+                }
+                globals[j][3][0] = ankle[0];
+                globals[j][3][1] = ankle[1];
+                if ctrl.phase == BroomPhase::SweepUnderRug {
+                    clip = [dx, dy, dir, 1.];
+                }
+            }
+            let idle = pose == WitchPose::Idle;
+            let bob = if idle { ctrl.bob_y / h } else { 0. };
+            if ctrl.view_yaw.is_some() {
+                mat4_rot_y(yaw_rad)
+            } else {
+                let turn = if matches!(
+                    ctrl.phase,
+                    BroomPhase::WalkToIcon
+                        | BroomPhase::WalkBackToRug
+                        | BroomPhase::ApproachRugEdge
+                        | BroomPhase::StandOnRug
+                ) {
+                    let amount = if dir > 0. {
+                        yaw_rad
+                    } else {
+                        std::f32::consts::PI - yaw_rad
+                    };
+                    -amount * 0.42
+                } else {
+                    0.
+                };
+                mat4_mul(
+                    mat4_translate(0., -bob, 0.),
+                    mat4_mul(mat4_scale(dir, 1., 1.), mat4_rot_y(turn)),
+                )
+            }
+        } else {
+            let norm = mat4_mul(
+                mat4_translate(
+                    self.norm_offset[0],
+                    self.norm_offset[1],
+                    self.norm_offset[2],
+                ),
+                mat4_scale(self.norm_scale, self.norm_scale, self.norm_scale),
+            );
+            mat4_mul(
+                mat4_translate(0., -bob_y_px / h, 0.),
+                mat4_mul(mat4_rot_y(yaw_rad), mat4_mul(mat4_rot_z(tilt_rad), norm)),
+            )
+        };
 
         // Upload per-primitive uniforms first so every draw reads its own exact matrices & material
         for prim in &self.primitives {
@@ -983,7 +1184,11 @@ impl Witch3dRenderer {
             if has_skin {
                 for (i, &node_idx) in prim.skin_joints.iter().enumerate().take(MAX_JOINTS) {
                     let g = globals.get(node_idx).copied().unwrap_or_else(mat4_identity);
-                    let ibm = prim.inverse_binds.get(i).copied().unwrap_or_else(mat4_identity);
+                    let ibm = prim
+                        .inverse_binds
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(mat4_identity);
                     joints_arr[i] = mat4_mul(g, ibm);
                 }
             }
@@ -997,7 +1202,8 @@ impl Witch3dRenderer {
                     1.0,
                     0.0,
                 ],
-                shadow_offset: [0.22, 0.28, 0.28, 0.0],
+                shadow_offset: [0.16, 0.28, 0.23, 0.0],
+                occlusion: clip,
                 joints: joints_arr,
             };
             self.queue
@@ -1014,8 +1220,8 @@ impl Witch3dRenderer {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Witch3dPass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
+                    view: self.msaa.as_ref().unwrap_or(&self.color_view),
+                    resolve_target: self.msaa.as_ref().map(|_| &self.color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
@@ -1032,15 +1238,15 @@ impl Witch3dRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            for prim in &self.primitives {
-                rpass.set_bind_group(0, &prim.uniform_bg, &[]);
-                rpass.set_bind_group(1, &prim.tex_bg, &[]);
-                rpass.set_vertex_buffer(0, prim.vb.slice(..));
-                rpass.set_index_buffer(prim.ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.set_pipeline(&self.pipeline_shadow);
-                rpass.draw_indexed(0..prim.index_count, 0, 0..1);
-                rpass.set_pipeline(&self.pipeline_main);
-                rpass.draw_indexed(0..prim.index_count, 0, 0..1);
+            for pipeline in [&self.pipeline_shadow, &self.pipeline_main] {
+                rpass.set_pipeline(pipeline);
+                for prim in &self.primitives {
+                    rpass.set_bind_group(0, &prim.uniform_bg, &[]);
+                    rpass.set_bind_group(1, &prim.tex_bg, &[]);
+                    rpass.set_vertex_buffer(0, prim.vb.slice(..));
+                    rpass.set_index_buffer(prim.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..prim.index_count, 0, 0..1);
+                }
             }
         }
 
@@ -1069,7 +1275,7 @@ impl Witch3dRenderer {
 
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::Maintain::Wait);
+        let _ = self.device.poll(wgpu::Maintain::Wait);
         {
             let mapped = slice.get_mapped_range();
             let row_bytes = (self.width * 4) as usize;
@@ -1092,16 +1298,25 @@ mod tests {
     fn mat4_ortho_maps_depth_to_wgpu_unit_range() {
         let m = mat4_ortho(-1.0, 1.0, -1.0, 1.0, -4.0, 4.0);
         let z_for = |z: f32| m[2][2] * z + m[3][2];
-        assert!((z_for(4.0) - 0.0).abs() < 1e-5, "front plane should map to z=0");
-        assert!((z_for(0.0) - 0.5).abs() < 1e-5, "center should map to z=0.5");
-        assert!((z_for(-4.0) - 1.0).abs() < 1e-5, "back plane should map to z=1");
+        assert!(
+            (z_for(4.0) - 0.0).abs() < 1e-5,
+            "front plane should map to z=0"
+        );
+        assert!(
+            (z_for(0.0) - 0.5).abs() < 1e-5,
+            "center should map to z=0.5"
+        );
+        assert!(
+            (z_for(-4.0) - 1.0).abs() < 1e-5,
+            "back plane should map to z=1"
+        );
     }
 
     #[test]
     fn witch_3d_wgsl_parses_cleanly() {
         let src = include_str!("witch_3d.wgsl");
-        let module = wgpu::naga::front::wgsl::parse_str(src)
-            .expect("witch_3d.wgsl must parse cleanly");
+        let module =
+            wgpu::naga::front::wgsl::parse_str(src).expect("witch_3d.wgsl must parse cleanly");
         let mut validator = wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),
             wgpu::naga::valid::Capabilities::all(),

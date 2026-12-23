@@ -5,6 +5,7 @@ mod broom;
 mod cloth;
 mod cloth_xpbd;
 mod config;
+mod glass;
 mod desktop_icons;
 mod device_security;
 mod renderer;
@@ -322,6 +323,12 @@ impl AppState {
 
     fn cancel_broom_session(&mut self) {
         self.cloth.release_scripted_lift();
+        if self.broom.is_sweeping() {
+            let rollback: Vec<_> = self.broom.icons.iter().filter(|ic| ic.touched)
+                .map(|ic| (ic.parsing_name.clone(),ic.original.0,ic.original.1)).collect();
+            desktop_icons::move_desktop_icons_by_name(&rollback);
+            self.refresh_lumps();
+        }
         desktop_icons::end_temp_disable_snap();
         if self.broom_enabled && self.rug_visible {
             let rug_rect = self.rug_screen_rect();
@@ -337,6 +344,7 @@ impl AppState {
     }
 
     fn try_launch_broom_sweep(&mut self, enter_wait_if_empty: bool) -> Option<(u32, [u8; 3])> {
+        if self.broom.is_sweeping() { return None; }
         if !self.is_paid && self.broom_uses_used >= MAX_FREE_BROOM_SWEEPS {
             return Some((self.lifts_used, accent_for_rug(self.active_rug)));
         }
@@ -359,13 +367,19 @@ impl AppState {
             return None;
         }
 
+        if !desktop_icons::ensure_icons_backup() {
+            self.broom.enter_waiting_selection(selected.len());
+            self.broom.speech_text = Some("تعذّر حفظ أماكن الأيقونات، جرّب تاني");
+            return None;
+        }
+
         // Check Windows Auto-Arrange flag before moving real icons
         if let Some(flags) = desktop_icons::get_desktop_folder_flags() {
             if desktop_icons::is_auto_arrange_enabled(flags) {
                 let body = wide(
                     "الترتيب التلقائي لأيقونات سطح المكتب مفعّل حالياً في ويندوز، وهو يمنع كنس الأيقونات تحت السجادة.\n\nهل تسمح بإيقافه مؤقتاً؟\n(يمكنك استرجاع أماكن الأيقونات والترتيب الأصلي في أي وقت عبر زر «استرجاع الأيقونات» في الإعدادات.)",
                 );
-                let caption = wide("الساحرة والمكنسة — تحت السجادة");
+                let caption = wide("الحجه والمكنسة — تحت السجادة");
                 let choice = unsafe {
                     windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
                         HWND::default(),
@@ -378,7 +392,6 @@ impl AppState {
                 if choice != windows::Win32::UI::WindowsAndMessaging::IDYES {
                     return None;
                 }
-                let _ = desktop_icons::ensure_icons_backup();
                 let mask = windows::Win32::UI::Shell::FWF_AUTOARRANGE.0 as u32;
                 if !desktop_icons::set_desktop_folder_flags(mask, 0) {
                     let err_msg = wide("تعذّر إيقاف الترتيب التلقائي تلقائياً. يرجى إلغاء تفعيله يدوياً من كليك يمين على سطح المكتب ← View ← Auto arrange icons.");
@@ -396,7 +409,6 @@ impl AppState {
             }
         }
 
-        let _ = desktop_icons::ensure_icons_backup();
         let _ = desktop_icons::begin_temp_disable_snap();
         self.cloth.flatten();
         self.save_current_config();
@@ -1608,12 +1620,7 @@ fn handle_settings_action(action: SettingsAction) {
                             );
                         }
                     } else {
-                        state.cloth.release_scripted_lift();
-                        desktop_icons::end_temp_disable_snap();
-                        state
-                            .broom
-                            .set_enabled_on_rug(false, rug_rect, bounds, state.scale);
-                        state.witch_overlay.hide();
+                        state.cancel_broom_session();
                     }
                     state.save_current_config();
                     state.needs_render = true;
@@ -1661,12 +1668,7 @@ fn handle_settings_action(action: SettingsAction) {
                     let rug_rect = state.rug_screen_rect();
                     let bounds = state.witch_overlay.desktop_bounds();
                     if !vis {
-                        state.cloth.release_scripted_lift();
-                        desktop_icons::end_temp_disable_snap();
-                        state
-                            .broom
-                            .set_enabled_on_rug(false, rug_rect, bounds, state.scale);
-                        state.witch_overlay.hide();
+                        state.cancel_broom_session();
                     } else if state.broom_enabled {
                         state
                             .broom
@@ -2256,6 +2258,10 @@ fn main() {
                                 state.broom.end_drag();
                                 state.save_current_config();
                             }
+                            WitchInput::ClickWitch if state.broom.phase==BroomPhase::StandOnRug
+                                && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000)!=0 => {
+                                state.broom.turn_for_inspection();
+                            }
                             WitchInput::ClickWitch | WitchInput::ClickActionPill | WitchInput::KeyEnter => {
                                 state.broom.trigger_poke();
                                 match state.broom.phase {
@@ -2369,7 +2375,9 @@ fn main() {
                         if state.sfx_enabled {
                             for sfx in state.broom.take_sfx_events() {
                                 match sfx {
-                                    BroomSfxEvent::Swish => state.broom_sfx.play_swish(),
+                                    BroomSfxEvent::Swish => state.broom_sfx.play_swish(state.broom.floor_friction),
+                                    BroomSfxEvent::Step => state.broom_sfx.play_step(),
+                                    BroomSfxEvent::Tap => state.broom_sfx.play_tap(),
                                     BroomSfxEvent::FootLift => state.broom_sfx.play_foot_lift(),
                                     BroomSfxEvent::RugThump => state.broom_sfx.play_rug_thump(),
                                 }
@@ -2405,6 +2413,15 @@ fn main() {
                                         let flush = std::mem::take(&mut pending_icon_moves);
                                         let _ = desktop_icons::move_desktop_icons_by_name(&flush);
                                     }
+                                    // Check Explorer's positions after restoring grid alignment.
+                                    desktop_icons::end_temp_disable_snap();
+                                    let actual = desktop_icons::read_desktop_icons();
+                                    let rug = state.rug_screen_rect();
+                                    state.broom.sweep_verified &= state.broom.icons.iter().all(|ic| {
+                                        actual.iter().any(|a| a.parsing_name == ic.parsing_name
+                                            && a.x > rug.left && a.x < rug.right()
+                                            && a.y > rug.top && a.y < rug.bottom())
+                                    });
                                     state.refresh_lumps();
                                 }
                                 state.needs_render = true;

@@ -809,7 +809,7 @@ impl ClothSim {
             return;
         }
         let max_pull = self.width.min(self.height) * 0.45;
-        let pull = (inward_pull_px + lift_z * 1.15).clamp(0.0, max_pull);
+        let pull = (inward_pull_px + lift_z * 0.14).clamp(0.0, max_pull);
         self.target_x = self.anchor_x + self.scripted_inward_dx * pull;
         self.target_y = self.anchor_y + self.scripted_inward_dy * pull;
     }

@@ -1406,7 +1406,7 @@ unsafe fn paint_settings_tab(buf: &mut [u8], mdc: HDC, state: &SettingsState) {
     );
     draw_label(
         mdc,
-        "الساحرة والمكنسة (50 تفاعل مصري)",
+        "الحجه والمكنسة (50 تفاعل مصري)",
         rr(416, bp.top + 14, bp.right - 22, bp.top + 42),
         14,
         700,
@@ -1415,7 +1415,7 @@ unsafe fn paint_settings_tab(buf: &mut [u8], mdc: HDC, state: &SettingsState) {
     );
     draw_label(
         mdc,
-        "اضغط عليها أو اسحبها على الديسكتوب وهترد عليك وتكنس الأيقونات تحت السجادة",
+        "اضغط للكنس، أو اضغط مع Shift للفّ الحجه من الأربع جهات",
         rr(416, bp.top + 40, bp.right - 22, bp.top + 64),
         10,
         400,

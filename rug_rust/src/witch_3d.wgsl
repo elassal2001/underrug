@@ -7,6 +7,7 @@ struct WitchUniforms {
     base_color_factor: vec4<f32>, // RGBA fallback / tint
     params: vec4<f32>,            // (has_texture, has_skin, opacity, floor_y)
     shadow_offset: vec4<f32>,     // (sun_dx, sun_dz, shadow_alpha, 0.0)
+    occlusion: vec4<f32>,
     joints: array<mat4x4<f32>, 128>,
 };
 
@@ -31,6 +32,7 @@ struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
+    @location(2) world: vec3<f32>,
 };
 
 fn apply_skin_pos(pos: vec3<f32>, j: vec4<u32>, w: vec4<f32>) -> vec3<f32> {
@@ -77,6 +79,7 @@ fn vs_witch_3d(v: VertexIn) -> VertexOut {
     out.clip_pos = u.view_proj * world_pos;
     out.world_normal = world_n;
     out.uv = v.uv;
+    out.world = world_pos.xyz;
     return out;
 }
 
@@ -85,11 +88,15 @@ fn fs_witch_3d(in: VertexOut) -> @location(0) vec4<f32> {
     var col = u.base_color_factor.rgb;
     var alpha = u.base_color_factor.a;
     if (u.params.x > 0.5) {
-        let tex = textureSample(base_tex, base_samp, in.uv);
+        let tex = textureSampleBias(base_tex, base_samp, in.uv, -0.95);
         col = col * tex.rgb;
         alpha = alpha * tex.a;
     }
     alpha = alpha * u.params.z;
+    // The lifted cloth occludes the low part of the shaft and the straw.
+    let depth = in.world.x * u.occlusion.z - u.occlusion.x;
+    let low = in.world.y < max(0.13, u.occlusion.y + 0.09) + depth * 0.32;
+    if (u.occlusion.w > 0.5 && depth > 0.0 && low) { discard; }
     if (alpha < 0.02) {
         discard;
     }
@@ -107,7 +114,8 @@ fn fs_witch_3d(in: VertexOut) -> @location(0) vec4<f32> {
     let rim = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 3.0) * 0.18;
 
     let lighting = 0.28 + 0.58 * wrap + 0.24 * ndotl + fill;
-    let lit = col * lighting + vec3<f32>(0.98, 0.92, 0.82) * rim;
+    let bounce = vec3<f32>(0.98, 0.92, 0.82) * rim;
+    let lit = mix(col * lighting + bounce, col * (0.57 + 0.42 * lighting) + bounce * 0.28, u.params.x);
     let cl = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(cl * alpha, alpha);
 }
@@ -121,7 +129,8 @@ fn vs_shadow_3d(v: VertexIn) -> @builtin(position) vec4<f32> {
     let h = max(wp.y - floor_y, 0.0);
     wp.x = wp.x + h * u.shadow_offset.x;
     wp.z = wp.z + h * u.shadow_offset.y;
-    wp.y = floor_y + 0.002;
+    wp.y = floor_y - 0.01 - 0.115*h;
+    wp.z = -1.5;
     return u.view_proj * vec4<f32>(wp, 1.0);
 }
 

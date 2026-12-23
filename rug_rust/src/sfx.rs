@@ -16,7 +16,8 @@ pub struct BroomSfx {
     swish_b: Vec<u8>,
     foot_lift: Vec<u8>,
     rug_thump: Vec<u8>,
-    swish_toggle: bool,
+    step: Vec<u8>,
+    tap: Vec<u8>,
 }
 
 fn encode_wav_i16(samples: &[i16]) -> Vec<u8> {
@@ -114,7 +115,8 @@ impl BroomSfx {
             swish_b: synth_swish(0.22, 0x9182_7364, 1.25, 0.26),
             foot_lift: synth_swish(0.18, 0x44FE_1231, 0.55, 0.16),
             rug_thump: synth_rug_thump(0.32, 0.42),
-            swish_toggle: false,
+            step: synth_rug_thump(0.095, 0.12),
+            tap: synth_swish(0.065, 0x9721, 1.8, 0.15),
         }
     }
 
@@ -128,13 +130,20 @@ impl BroomSfx {
         }
     }
 
-    pub fn play_swish(&mut self) {
-        self.swish_toggle = !self.swish_toggle;
-        if self.swish_toggle {
-            Self::play_buf(&self.swish_a);
+    pub fn play_swish(&self, friction: f32) {
+        Self::play_buf(if friction < 5. {
+            &self.swish_b
         } else {
-            Self::play_buf(&self.swish_b);
-        }
+            &self.swish_a
+        });
+    }
+
+    pub fn play_step(&self) {
+        Self::play_buf(&self.step);
+    }
+
+    pub fn play_tap(&self) {
+        Self::play_buf(&self.tap);
     }
 
     pub fn play_foot_lift(&self) {
