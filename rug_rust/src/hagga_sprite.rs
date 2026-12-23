@@ -28,7 +28,6 @@ struct Frame {
     grip: Option<Point>,
     toe: Option<Point>,
     eye: Option<Point>,
-    mouth: Option<Point>,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +36,7 @@ struct Atlas {
     turn: Vec<Frame>,
     walk: Vec<Frame>,
     sweep: Vec<Frame>,
+    edge_step: Vec<Frame>,
     lift: Vec<Frame>,
     under: Vec<Frame>,
 }
@@ -129,15 +129,12 @@ impl HaggaSprite {
         } else if under {
             (nearest(&self.atlas.under, work, false), dir)
         } else if lift {
-            let reach = ctrl
-                .lift_fraction
-                .max(if ctrl.lip.is_some() { 0.16 } else { 0. });
-            let reach = if ctrl.foot_return > 0. {
-                reach.max((1. - ctrl.foot_return) * 0.36)
-            } else {
-                reach
-            };
-            (nearest(&self.atlas.lift, reach, false), dir)
+            (
+                nearest(&self.atlas.lift, ctrl.lift_pose_progress(), false),
+                dir,
+            )
+        } else if let Some(progress) = ctrl.edge_step_progress() {
+            (nearest(&self.atlas.edge_step, progress, false), dir)
         } else if walking && ctrl.step_weight > 0.12 {
             (nearest(&self.atlas.walk, ctrl.stride, true), dir)
         } else {
@@ -159,13 +156,12 @@ impl HaggaSprite {
         let gait = ctrl.stride * std::f32::consts::TAU;
         let sway = 0.014 * effort * gait.sin() + if walking { 0.008 * gait.sin() } else { 0. };
         let breath = 0.0035 * (motion * 2.5).sin() - 0.013 * effort * gait.sin().powi(2);
-        let nod = 0.012 * (ctrl.poke_bounce * std::f32::consts::PI).sin();
+        let nod = if ctrl.is_sweeping() {
+            0.
+        } else {
+            0.007 * (ctrl.poke_bounce * std::f32::consts::PI).sin()
+        };
         let blink = (1. - ((motion % 3.8) - 2.42).abs() / 0.078).max(0.);
-        let speech = ctrl
-            .active_speech_animated()
-            .map_or(0., |(_, alpha, time, _)| {
-                alpha * ((time * 15.4).sin() * (time * 3.9).cos()).abs()
-            });
         let lip = ctrl.lip.map(|(x, y)| Point {
             x: dir * (x - ctrl.witch_x) / scale,
             y: (y - ctrl.witch_y) / scale,
@@ -200,7 +196,7 @@ impl HaggaSprite {
         let target_toe = frame
             .toe
             .zip(lip)
-            .map(|(toe, target)| toe.mix(target, 0.86));
+            .map(|(toe, target)| toe.mix(target, ctrl.toe_contact_weight()));
         for y in y0..y1 {
             let local_y = (y as f32 + 0.5 - cy) / scale;
             let upper = smooth((-local_y - 0.28) / 0.66);
@@ -212,16 +208,12 @@ impl HaggaSprite {
                     y: local_y - upper * (breath + nod),
                 };
                 if let (Some(toe), Some(target)) = (frame.toe, target_toe) {
-                    let weight = compact_weight(point, target, 0.20, 0.25);
-                    point.x -= (target.x - toe.x).clamp(-0.12, 0.12) * weight;
-                    point.y -= (target.y - toe.y).clamp(-0.14, 0.14) * weight;
+                    let weight = compact_weight(point, target, 0.17, 0.18);
+                    point.x -= (target.x - toe.x).clamp(-0.15, 0.15) * weight;
+                    point.y -= (target.y - toe.y).clamp(-0.11, 0.11) * weight;
                 }
                 if let Some(eye) = frame.eye {
-                    point.y -= 0.009 * blink * compact_weight(point, eye, 0.050, 0.018);
-                }
-                if let Some(mouth) = frame.mouth {
-                    let w = compact_weight(point, mouth, 0.022, 0.018);
-                    point.y -= 0.007 * speech * w;
+                    point.y -= 0.004 * blink * compact_weight(point, eye, 0.050, 0.018);
                 }
                 let u = 122. + point.x * 320.;
                 let v = 326. + point.y * 320.;
@@ -229,13 +221,7 @@ impl HaggaSprite {
                 {
                     continue;
                 }
-                let mut pixel = sample(&self.pixels, left as f32 + u, top as f32 + v);
-                if let Some(mouth) = frame.mouth {
-                    let shadow = 1. - 0.53 * speech * compact_weight(point, mouth, 0.017, 0.007);
-                    for c in &mut pixel[..3] {
-                        *c *= shadow;
-                    }
-                }
+                let pixel = sample(&self.pixels, left as f32 + u, top as f32 + v);
                 composite(buf, (y * width + x) * 4, pixel);
             }
         }

@@ -6,6 +6,11 @@ use crate::witch_reactions::{pick_reaction, ReactionKind};
 pub const BROOM_COM_INTERVAL_SEC: f32 = 0.025; // 40 Hz max Shell icon-position updates
                                                // Distance per complete left/right cycle in the bundled Walk clip.
 const STRIDE_HEIGHTS: f32 = 0.64;
+const EDGE_STEP_SECS: f32 = 0.42;
+const EDGE_SETTLE_SECS: f32 = 0.10;
+const SHOE_CONTACT_SEC: f32 = 0.46;
+const LIFT_UP_SEC: f32 = 0.84;
+const LIFT_TOTAL_SEC: f32 = 1.00;
 pub const MAX_OVERLAY_DUST: usize = 160;
 
 /// Full 14-frame animation library for the realistic Arabic tarha witch.
@@ -198,6 +203,14 @@ impl Rng {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EdgeStep {
+    from: (f32, f32),
+    to: (f32, f32),
+    elapsed: f32,
+    initial_pose: f32,
+}
+
 pub struct BroomController {
     pub phase: BroomPhase,
     pub icons: Vec<TrackedIcon>,
@@ -231,6 +244,8 @@ pub struct BroomController {
     pub step_forward: f32,
     pub pivot: f32,
     pub foot_return: f32,
+    edge_step: Option<EdgeStep>,
+    lift_started: bool,
     pub view_yaw: Option<f32>,
     view_index: u8,
     pub stroke: f32,
@@ -304,6 +319,8 @@ impl BroomController {
             step_forward: 1.,
             pivot: 0.,
             foot_return: 0.,
+            edge_step: None,
+            lift_started: false,
             view_yaw: None,
             view_index: 0,
             stroke: 0.0,
@@ -531,6 +548,8 @@ impl BroomController {
             return;
         }
         self.lip = None;
+        self.edge_step = None;
+        self.lift_started = false;
         self.swept_count_this_session = 0;
         self.lift_fraction = 0.;
         let was_sweeping = self.is_sweeping();
@@ -651,6 +670,7 @@ impl BroomController {
             .collect();
 
         self.target_spot = Some(spot);
+        self.edge_step = None;
         self.active_icon_idx = self.pick_next_unstaged_icon(spot);
         self.waiting_selected_count = 0;
         self.phase_timer = 0.0;
@@ -918,6 +938,88 @@ impl BroomController {
         false
     }
 
+    /// The last authored step starts before the walk comes to a stop.
+    pub fn edge_step_progress(&self) -> Option<f32> {
+        if self.phase != BroomPhase::ApproachRugEdge {
+            return None;
+        }
+        self.edge_step.map(|step| {
+            let progress = (step.elapsed / EDGE_STEP_SECS).min(1.);
+            step.initial_pose + (1. - step.initial_pose) * progress
+        })
+    }
+
+    pub fn lift_pose_progress(&self) -> f32 {
+        match self.phase {
+            BroomPhase::LiftRugWithFoot => (self.phase_timer / LIFT_TOTAL_SEC).clamp(0., 1.),
+            BroomPhase::LowerFootAndDrop => {
+                if self.drop_triggered {
+                    (SHOE_CONTACT_SEC / LIFT_TOTAL_SEC) * (1. - self.foot_return)
+                } else {
+                    (SHOE_CONTACT_SEC + (LIFT_UP_SEC - SHOE_CONTACT_SEC) * self.lift_fraction)
+                        / LIFT_TOTAL_SEC
+                }
+            }
+            _ => 0.,
+        }
+    }
+
+    pub fn toe_contact_weight(&self) -> f32 {
+        if self.phase == BroomPhase::LiftRugWithFoot {
+            let u = ((self.phase_timer - 0.32) / (SHOE_CONTACT_SEC - 0.32)).clamp(0., 1.);
+            return u * u * (3. - 2. * u);
+        }
+        if self.lip.is_some() {
+            1.
+        } else {
+            0.
+        }
+    }
+
+    fn finish_edge_step(&mut self, spot: TargetSpot, dt: f32) -> bool {
+        let target = (
+            spot.edge_x - spot.inward_dx * 0.29 * self.sprite_height_px,
+            spot.edge_y + 0.04 * self.sprite_height_px,
+        );
+        if self.edge_step.is_none() {
+            let distance = (target.0 - self.witch_x).hypot(target.1 - self.witch_y);
+            if distance > 0.23 * self.sprite_height_px {
+                self.walk_toward(target.0, target.1, 245., dt);
+                return false;
+            }
+            self.face(spot.facing_right);
+            if self.pivot > 0. {
+                self.set_pose(WitchPose::Idle);
+                return false;
+            }
+            self.edge_step = Some(EdgeStep {
+                from: (self.witch_x, self.witch_y),
+                to: target,
+                elapsed: 0.,
+                initial_pose: if distance < 0.04 * self.sprite_height_px {
+                    0.65
+                } else {
+                    0.
+                },
+            });
+        }
+        if let Some(step) = &mut self.edge_step {
+            let old = step.elapsed;
+            step.elapsed += dt;
+            let t = (step.elapsed / EDGE_STEP_SECS).min(1.);
+            // Velocity eases off as the leading shoe accepts her weight.
+            let progress = t * (2. - t);
+            self.witch_x = step.from.0 + (step.to.0 - step.from.0) * progress;
+            self.witch_y = step.from.1 + (step.to.1 - step.from.1) * progress;
+            self.bob_y = 0.;
+            if old < EDGE_STEP_SECS * 0.75 && step.elapsed >= EDGE_STEP_SECS * 0.75 {
+                self.sfx_events.push(BroomSfxEvent::Step);
+            }
+            return step.elapsed >= EDGE_STEP_SECS + EDGE_SETTLE_SECS;
+        }
+        false
+    }
+
     pub fn step(
         &mut self,
         raw_dt: f32,
@@ -1182,22 +1284,16 @@ impl BroomController {
                     self.cancel_to_rug(rug);
                     return (BroomStepOutput::None, Vec::new());
                 };
-                let stand_x = spot.edge_x - spot.inward_dx * 0.29 * self.sprite_height_px;
-                let stand_y = spot.edge_y + 0.04 * self.sprite_height_px;
-                if self.walk_toward(stand_x, stand_y, 260.0, dt) {
-                    self.face(spot.facing_right);
-                    if self.pivot > 0. {
-                        self.set_pose(WitchPose::Idle);
-                        return (output, Vec::new());
-                    }
+                if self.finish_edge_step(spot, dt) {
+                    self.edge_step = None;
                     self.phase = BroomPhase::LiftRugWithFoot;
-                    self.phase_timer = 0.0;
-                    self.lift_z_current = 0.0;
-                    self.inward_pull_current = 0.0;
+                    self.phase_timer = 0.;
+                    self.lift_fraction = 0.;
+                    self.lift_started = false;
+                    self.lift_z_current = 0.;
+                    self.inward_pull_current = 0.;
+                    self.lip = None;
                     self.set_pose(WitchPose::Lift1);
-                    self.sfx_events.push(BroomSfxEvent::FootLift);
-                    self.say(ReactionKind::LiftRug, 2.8);
-                    output = BroomStepOutput::StartLift(spot);
                 }
             }
 
@@ -1206,55 +1302,46 @@ impl BroomController {
                     self.cancel_to_rug(rug);
                     return (BroomStepOutput::None, Vec::new());
                 };
-                self.facing_right = spot.facing_right;
-                let dur = 0.62;
-                let t = (self.phase_timer / dur).clamp(0.0, 1.0);
-                // Smooth Lift1 -> Lift2 foot-raising sequence
-                if t < 0.42 {
-                    self.set_pose(WitchPose::Lift1);
-                } else {
+                self.bob_y = 0.;
+                let elapsed = self.phase_timer;
+                // All reaching poses occur with a stationary rug. Engage
+                // the cloth only after the toe reaches the edge.
+                let mouth = foot_world_pos.unwrap_or((spot.edge_x, spot.edge_y));
+                if self.toe_contact_weight() > 0. {
+                    self.lip = Some(mouth);
+                }
+                if elapsed < SHOE_CONTACT_SEC {
+                    return (output, Vec::new());
+                }
+                if !self.lift_started {
+                    self.lift_started = true;
+                    self.dust_accum = 0.;
+                    self.sfx_events.push(BroomSfxEvent::FootLift);
+                    self.say(ReactionKind::LiftRug, 2.8);
+                    return (BroomStepOutput::StartLift(spot), Vec::new());
+                }
+
+                let u =
+                    ((elapsed - SHOE_CONTACT_SEC) / (LIFT_UP_SEC - SHOE_CONTACT_SEC)).clamp(0., 1.);
+                let ease = u * u * (3. - 2. * u);
+                self.lift_fraction = ease;
+                self.lift_z_current = (44. * self.rug_scale.sqrt()).clamp(32., 58.) * ease;
+                self.inward_pull_current = 0.13 * self.sprite_height_px * ease;
+                if u > 0.44 {
                     self.set_pose(WitchPose::Lift2);
                 }
-                self.bob_y = 0.0;
-                // Transfer weight before putting pressure on the edge.
-                let u = ((t - 0.18) / 0.82).clamp(0., 1.);
-                let ease = u * u * (3. - 2. * u);
-                let max_z = (44.0 * self.rug_scale.sqrt()).clamp(32.0, 58.0);
-                let max_pull = 0.19 * self.sprite_height_px;
-                self.lift_z_current = max_z * ease;
-                self.inward_pull_current = max_pull * ease;
-
-                self.lift_fraction = ease;
-                let (ax, ay) = foot_world_pos.unwrap_or((spot.edge_x, spot.edge_y));
-                let seat = (t / 0.18).min(1.);
-                let seat = seat * seat * (3. - 2. * seat);
-                let start = self.witch_x + self.direction() * 0.143 * self.sprite_height_px;
-                self.lip = Some((
-                    start + (ax - start) * seat,
-                    ay - (1. - seat) * 0.02 * self.sprite_height_px,
-                ));
-
-                if dust_enabled && self.dust_accum > 0.09 {
-                    self.dust_accum = 0.0;
-                    self.spawn_overlay_dust(ax, ay, -spot.inward_dx, -0.35, 0.78);
-                    self.rug_dust_queue.push(RugDustRequest {
-                        screen_x: ax,
-                        screen_y: ay,
-                        dir_x: -spot.inward_dx,
-                        dir_y: -0.2,
-                        intensity: 0.9,
-                    });
+                if dust_enabled && self.dust_accum > 0.105 && u < 0.78 {
+                    self.dust_accum = 0.;
+                    self.spawn_overlay_dust(mouth.0, mouth.1, -spot.inward_dx, -0.35, 0.55);
                 }
-
                 output = BroomStepOutput::UpdateLift {
                     lift_z: self.lift_z_current,
                     inward_pull_px: self.inward_pull_current,
                 };
-
-                if t >= 1.0 {
+                if elapsed >= LIFT_TOTAL_SEC {
                     self.phase = BroomPhase::SweepUnderRug;
-                    self.phase_timer = 0.0;
-                    self.cycle_phase = 0.0;
+                    self.phase_timer = 0.;
+                    self.cycle_phase = 0.;
                     self.stroke = 0.;
                     self.previous_tip = None;
                     self.set_pose(WitchPose::Under1);
@@ -1566,6 +1653,50 @@ mod tests {
     }
 
     #[test]
+    fn final_step_settles_before_the_rug_lift_begins() {
+        let rug = RugScreenRect {
+            left: 800.,
+            top: 100.,
+            width: 400.,
+            height: 450.,
+        };
+        let mut c = BroomController::new();
+        c.start_sweep_selected(
+            &[sample_icon("book", 240., 355.)],
+            rug,
+            (0., 0., 1920., 1080.),
+            1.,
+        );
+        let spot = c.target_spot.unwrap();
+        let stop = (
+            spot.edge_x - 0.29 * c.sprite_height_px,
+            spot.edge_y + 0.04 * c.sprite_height_px,
+        );
+        c.phase = BroomPhase::ApproachRugEdge;
+        c.facing_right = true;
+        c.witch_x = stop.0 - 40.;
+        c.witch_y = stop.1;
+        let mut settled_frames = 0;
+        let mut observed_final_step = false;
+        for _ in 0..100 {
+            let (event, _) = c.step(0.02, rug, None, false);
+            if c.edge_step_progress().is_some() {
+                observed_final_step = true;
+            }
+            if c.witch_x == stop.0 && c.witch_y == stop.1 {
+                settled_frames += 1;
+            }
+            if matches!(event, BroomStepOutput::StartLift(_)) {
+                assert!(observed_final_step);
+                assert!(settled_frames >= 20);
+                return;
+            }
+            assert!(matches!(event, BroomStepOutput::None));
+        }
+        panic!("shoe never reached the rug");
+    }
+
+    #[test]
     fn shoe_reaches_the_edge_before_the_lift_and_returns_with_the_cloth() {
         let rug = RugScreenRect {
             left: 800.,
@@ -1583,14 +1714,15 @@ mod tests {
         c.phase = BroomPhase::LiftRugWithFoot;
         c.witch_x = rug.left - 0.29 * c.sprite_height_px;
         let step = |c: &mut BroomController| c.step(0.02, rug, Some((800., 355.)), false).0;
-        for _ in 0..5 {
-            assert!(matches!(
-                step(&mut c),
-                BroomStepOutput::UpdateLift { lift_z: 0., .. }
-            ));
+        while c.phase_timer + 0.02 < SHOE_CONTACT_SEC {
+            assert!(matches!(step(&mut c), BroomStepOutput::None));
+            assert_eq!(c.lift_z_current, 0.);
         }
+        assert!(matches!(step(&mut c), BroomStepOutput::StartLift(_)));
+        assert_eq!(c.lift_z_current, 0.);
+        assert_eq!(c.toe_contact_weight(), 1.);
         while c.phase == BroomPhase::LiftRugWithFoot {
-            step(&mut c);
+            assert!(matches!(step(&mut c), BroomStepOutput::UpdateLift { .. }));
         }
         assert_eq!(c.lip, Some((800., 355.)));
         c.phase = BroomPhase::LowerFootAndDrop;

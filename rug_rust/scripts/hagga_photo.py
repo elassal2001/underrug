@@ -1,6 +1,6 @@
-"""Build the 2.5D character atlas from the three approved chroma-key pose sheets.
+"""Build the 2.5D character atlas from approved chroma-key pose sheets.
 
-Run from rug_rust: python scripts/hagga_photo.py WALK.png WORK.png TURN.png
+Run from rug_rust: python scripts/hagga_photo.py WALK.png WORK.png TURN.png LIFT.png
 Uses numpy, Pillow and OpenCV. Pose landmarks use the sheets' original pixels.
 """
 import json
@@ -31,7 +31,7 @@ def matte(path):
 
 
 def pose(sheet, index, columns, root_x, baseline, head_y, *, eye=None, mouth=None,
-         grip=None, toe=None, detach=False):
+         grip=None, toe=None, detach=False, preserve_raised_shoe=False):
     height, width = sheet.shape[:2]
     col, row = index % columns, index // columns
     x0, x1 = round(col * width / columns), round((col + 1) * width / columns)
@@ -42,7 +42,13 @@ def pose(sheet, index, columns, root_x, baseline, head_y, *, eye=None, mouth=Non
         # broom. Keep the grip and sleeve pixels for the hand occlusion.
         gx, gy = grip
         yy, xx = np.ogrid[y0:y1, x0:x1]
-        src[(yy > gy + 12) & (xx > gx - 9)] = 0.
+        cut = gx - 9
+        if preserve_raised_shoe:
+            # Preserve the raised toe below the hand while removing the
+            # complete photographed brush and its exposed shadow.
+            toe_x, toe_y = toe
+            cut = np.where((yy >= toe_y - 36) & (yy <= toe_y + 33), toe_x + 10, cut)
+        src[(yy > gy + 10) & (xx > cut)] = 0.
     k = HEIGHT / (baseline - head_y)
     offset = ORIGIN - np.array([root_x - x0, baseline - y0]) * k
     image = cv2.warpAffine(src, np.column_stack([np.eye(2) * k, offset]), CELL,
@@ -54,7 +60,7 @@ def pose(sheet, index, columns, root_x, baseline, head_y, *, eye=None, mouth=Non
     return image, marks
 
 
-def motion_between(start, end, count):
+def motion_between(start, end, count, silhouette=.45):
     first, before = start
     last, after = end
     feature = lambda pixels: cv2.cvtColor(np.clip(pixels[:, :, :3] + (255 - pixels[:, :, 3:]) * .25,
@@ -77,7 +83,7 @@ def motion_between(start, end, count):
         alpha_a, alpha_b = a[:, :, 3], b[:, :, 3]
         confidence = np.abs(alpha_a - alpha_b) / 255.
         dominant = a if t < .5 else b
-        mask = (confidence * .45)[:, :, None]
+        mask = (confidence * silhouette)[:, :, None]
         mixed = mixed * (1. - mask) + dominant * mask
         marks = {name: before[name] * (1 - t) + after[name] * t
                  for name in before.keys() & after.keys()}
@@ -102,18 +108,18 @@ def sequence(keys, count, loop=False):
     return frames
 
 
-def upright_under(pose):
+def upright_under(pose, dx=54., dy=25.):
     """Retract the arms and upper body in the return swing; hold the foot fixed."""
     pixels, markers = pose
     amount = np.clip((283. - GRID[:, :, 1]) / 240., 0., 1.) ** .8
-    coords = GRID + np.stack([54. * amount, 25. * amount], -1)
+    coords = GRID + np.stack([dx * amount, dy * amount], -1)
     image = cv2.remap(pixels, coords, None, cv2.INTER_LINEAR)
     transformed = {}
     for key, point in markers.items():
         p = point.copy()
         for _ in range(5):
             w = max(0., min(1., (283. - p[1]) / 240.)) ** .8
-            p = point - np.array([54., 25.]) * w
+            p = point - np.array([dx, dy]) * w
         transformed[key] = p
     return image, transformed
 
@@ -143,7 +149,7 @@ def make_atlas(groups):
 
 
 def main():
-    walk, work, turn = [matte(path) for path in sys.argv[1:]]
+    walk, work, turn, lift = [matte(path) for path in sys.argv[1:]]
     stand = []
     # Coordinates from the six and eight pose photography sheets. Pelvis
     # and floor registrations keep height and weight consistent.
@@ -164,16 +170,36 @@ def main():
     sweep_mid = pose(work, 1, 3, 694, 499, 16, grip=(790, 293), detach=True)
     sweep_end = pose(work, 2, 3, 1194, 499, 23, grip=(1356, 304), detach=True)
     sweep_start = upright_under(sweep_mid)
-    low_toe = pose(work, 3, 3, 191, 1009, 522, toe=(376, 967))
-    high_toe = pose(work, 4, 3, 697, 1004, 524, toe=(883, 862))
-    under_end = pose(work, 5, 3, 1156, 1005, 538, grip=(1334, 808), toe=(1352, 881), detach=True)
-    under_start = upright_under(under_end)
+    # Shared registration keeps the back shoe still from the weight shift
+    # onward. Head height reference is fixed so the forward bend is retained.
+    lift_keys = [
+        pose(lift, 0, 4, 219, 436, 13),
+        pose(lift, 1, 4, 614, 437, 13),
+        pose(lift, 2, 4, 1056, 437, 13),
+        pose(lift, 3, 4, 1498, 437, 13, toe=(1643, 403)),
+        pose(lift, 4, 4, 193, 879, 455, toe=(327, 841)),
+        pose(lift, 5, 4, 625, 879, 455, toe=(769, 825)),
+        pose(lift, 6, 4, 1062, 879, 455, toe=(1215, 821)),
+    ]
+    edge_step = list(motion_between(lift_keys[0], lift_keys[1], 24, silhouette=.84))
+    edge_step.append(lift_keys[1])
+
+    # Frames 28 and 50 mark rug contact and the end of upward travel
+    # (0.46 and 0.84 seconds on the controller's one-second lift timeline).
+    lift_frames = []
+    for first, last, count in zip(lift_keys[1:], lift_keys[2:], [10, 10, 8, 11, 11]):
+        lift_frames.extend(motion_between(first, last, count, silhouette=.86))
+    lift_frames.extend([lift_keys[-1]] * 11)
+    under_end = pose(lift, 7, 4, 1496, 879, 455, grip=(1595, 674),
+                     toe=(1625, 823), detach=True, preserve_raised_shoe=True)
+    under_start = upright_under(under_end, dx=33., dy=16.)
     make_atlas({
         "stand": stand,
         "turn": sequence(stand, 4, loop=True),
         "walk": sequence(walk_pose, 8, loop=True),
         "sweep": sequence([sweep_start, sweep_mid, sweep_end], 14),
-        "lift": sequence([stand[1], low_toe, high_toe], 12),
+        "edge_step": edge_step,
+        "lift": lift_frames,
         "under": sequence([under_start, under_end], 22),
     })
 
