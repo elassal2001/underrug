@@ -4,6 +4,8 @@ use crate::desktop_icons::{
 use crate::witch_reactions::{pick_reaction, ReactionKind};
 
 pub const BROOM_COM_INTERVAL_SEC: f32 = 0.04; // 25 Hz max Shell COM updates
+                                              // Distance per complete left/right cycle in the bundled Walk clip.
+const STRIDE_HEIGHTS: f32 = 0.64;
 pub const MAX_OVERLAY_DUST: usize = 160;
 
 /// Full 14-frame animation library for the realistic Arabic tarha witch.
@@ -217,6 +219,10 @@ pub struct BroomController {
     pub swept_count_this_session: usize,
     pub lip: Option<(f32, f32)>,
     pub stride: f32,
+    pub step_weight: f32,
+    pub step_forward: f32,
+    pub pivot: f32,
+    pub foot_return: f32,
     pub view_yaw: Option<f32>,
     view_index: u8,
     pub stroke: f32,
@@ -285,6 +291,10 @@ impl BroomController {
             swept_count_this_session: 0,
             lip: None,
             stride: 0.0,
+            step_weight: 0.,
+            step_forward: 1.,
+            pivot: 0.,
+            foot_return: 0.,
             view_yaw: None,
             view_index: 0,
             stroke: 0.0,
@@ -445,6 +455,7 @@ impl BroomController {
         self.is_sweeping()
             || !self.overlay_dust.is_empty()
             || self.phase == BroomPhase::WaitingSelection
+            || self.pivot > 0.
             || self.pose_blend < 0.99
             || self.speech_timer > 0.0
             || self.poke_bounce > 0.01
@@ -461,6 +472,8 @@ impl BroomController {
         self.rug_scale = rug_scale.clamp(0.55, 1.55);
         self.sprite_height_px = (224.0 * self.rug_scale.powf(0.24)).clamp(185.0, 260.0);
         if !enabled {
+            self.pivot = 0.;
+            self.step_weight = 0.;
             self.phase = BroomPhase::Hidden;
             self.icons.clear();
             self.active_icon_idx = None;
@@ -832,27 +845,49 @@ impl BroomController {
         }
     }
 
+    // One odometer drives both the walking clip and the legs under a sweep.
+    // Advancing by actual travel keeps the support foot planted at varying FPS.
+    fn travel(&mut self, dx: f32, dy: f32, dt: f32) {
+        self.witch_x += dx;
+        self.witch_y += dy;
+        let distance = dx.hypot(dy);
+        let old = self.stride;
+        self.stride = (old + distance / (self.sprite_height_px * STRIDE_HEIGHTS)).fract();
+        if self.stride < old || (old < 0.5 && self.stride >= 0.5) {
+            self.sfx_events.push(BroomSfxEvent::Step);
+        }
+        let weight = (distance / (dt * self.sprite_height_px * 0.38)).min(1.);
+        self.step_weight += (weight - self.step_weight) * (dt * 12.).min(1.);
+        if distance > 0.01 {
+            self.step_forward = self.direction() * dx / distance;
+        }
+    }
+
+    fn face(&mut self, right: bool) {
+        if self.facing_right != right {
+            self.pivot = 1.;
+            self.facing_right = right;
+        }
+    }
+
     fn walk_toward(&mut self, tx: f32, ty: f32, speed_px_s: f32, dt: f32) -> bool {
         let dx = tx - self.witch_x;
         let dy = ty - self.witch_y;
         let dist = dx.hypot(dy);
-        if dx.abs() > 3.0 {
-            self.facing_right = dx > 0.0;
+        if dx.abs() > 8.0 && dist > 24. {
+            self.face(dx > 0.);
         }
-        if dist <= speed_px_s * dt + 4.0 {
-            self.witch_x = tx;
-            self.witch_y = ty;
-            self.bob_y = 0.0;
+        if self.pivot > 0. {
+            self.set_pose(WitchPose::Idle);
+            self.bob_y = 0.;
+            return false;
+        }
+        let step = (speed_px_s * dt).min(dist);
+        let fraction = step / dist.max(0.0001);
+        self.travel(dx * fraction, dy * fraction, dt);
+        if step >= dist {
+            self.bob_y = 0.;
             return true;
-        }
-        self.witch_x += (dx / dist) * speed_px_s * dt;
-        self.witch_y += (dy / dist) * speed_px_s * dt;
-
-        // Smooth 4-frame biomechanical walk cycle (Contact R -> Passing R -> Contact L -> Passing L)
-        let old = self.stride;
-        self.stride = (old + speed_px_s * dt / (self.sprite_height_px * 0.72)).fract();
-        if self.stride < old || (old < 0.5 && self.stride >= 0.5) {
-            self.sfx_events.push(BroomSfxEvent::Step);
         }
         self.cycle_phase = 4. * self.stride;
         let frame = (self.cycle_phase as usize) % 4;
@@ -877,6 +912,19 @@ impl BroomController {
     ) -> (BroomStepOutput, Vec<(String, i32, i32)>) {
         let dt = raw_dt.clamp(0.002, 0.035);
         self.anim_time += dt;
+        self.foot_return = 0.;
+        self.pivot = (self.pivot - dt / 0.32).max(0.);
+        if self.pivot > 0.
+            || !matches!(
+                self.phase,
+                BroomPhase::WalkBackToRug
+                    | BroomPhase::WalkToIcon
+                    | BroomPhase::ApproachRugEdge
+                    | BroomPhase::SweepIconToRug
+            )
+        {
+            self.step_weight *= (-16. * dt).exp();
+        }
         if self.phase != BroomPhase::StandOnRug || self.is_user_dragging {
             self.view_yaw = None;
             self.view_index = 0;
@@ -1015,7 +1063,7 @@ impl BroomController {
                 let ic = &self.icons[idx];
                 let (stand_x, stand_y, right) = self.approach(ic, spot);
                 if self.walk_toward(stand_x, stand_y, 310.0, dt) {
-                    self.facing_right = right;
+                    self.face(right);
                     self.stroke = 0.;
                     self.previous_tip = None;
                     self.phase = BroomPhase::SweepIconToRug;
@@ -1051,9 +1099,16 @@ impl BroomController {
                         return (output, Vec::new());
                     }
                 }
-                let follow = 1. - (-11. * dt).exp();
-                self.witch_x += (tx - self.witch_x) * follow;
-                self.witch_y += (ty - self.witch_y) * follow;
+                if self.pivot > 0. {
+                    self.set_pose(WitchPose::Idle);
+                    return (output, Vec::new());
+                }
+                // Allow the folder to coast ahead. Catch up at a human pace,
+                // keeping the brush in its own contact / recovery cycle.
+                let (mx, my) = (tx - self.witch_x, ty - self.witch_y);
+                let max_step = self.sprite_height_px * 0.91 * dt;
+                let follow = (1. - (-9. * dt).exp()).min(max_step / mx.hypot(my).max(0.01));
+                self.travel(mx * follow, my * follow, dt);
                 self.bob_y = 0.;
                 if let Some((a, b)) = self.advance_stroke(dt, false) {
                     let mut contact = false;
@@ -1109,7 +1164,11 @@ impl BroomController {
                 let stand_x = spot.edge_x - spot.inward_dx * 0.29 * self.sprite_height_px;
                 let stand_y = spot.edge_y + 0.04 * self.sprite_height_px;
                 if self.walk_toward(stand_x, stand_y, 260.0, dt) {
-                    self.facing_right = spot.facing_right;
+                    self.face(spot.facing_right);
+                    if self.pivot > 0. {
+                        self.set_pose(WitchPose::Idle);
+                        return (output, Vec::new());
+                    }
                     self.phase = BroomPhase::LiftRugWithFoot;
                     self.phase_timer = 0.0;
                     self.lift_z_current = 0.0;
@@ -1136,7 +1195,9 @@ impl BroomController {
                     self.set_pose(WitchPose::Lift2);
                 }
                 self.bob_y = 0.0;
-                let ease = 1.0 - (1.0 - t).powi(3);
+                // Transfer weight before putting pressure on the edge.
+                let u = ((t - 0.18) / 0.82).clamp(0., 1.);
+                let ease = u * u * (3. - 2. * u);
                 let max_z = (44.0 * self.rug_scale.sqrt()).clamp(32.0, 58.0);
                 let max_pull = 0.19 * self.sprite_height_px;
                 self.lift_z_current = max_z * ease;
@@ -1144,7 +1205,13 @@ impl BroomController {
 
                 self.lift_fraction = ease;
                 let (ax, ay) = foot_world_pos.unwrap_or((spot.edge_x, spot.edge_y));
-                self.lip = Some((ax, ay));
+                let seat = (t / 0.18).min(1.);
+                let seat = seat * seat * (3. - 2. * seat);
+                let start = self.witch_x + self.direction() * 0.143 * self.sprite_height_px;
+                self.lip = Some((
+                    start + (ax - start) * seat,
+                    ay - (1. - seat) * 0.02 * self.sprite_height_px,
+                ));
 
                 if dust_enabled && self.dust_accum > 0.09 {
                     self.dust_accum = 0.0;
@@ -1251,12 +1318,26 @@ impl BroomController {
                 // Smooth reverse lowering animation: Lift2 -> Lift1 -> Idle
                 if t < 0.35 {
                     self.set_pose(WitchPose::Lift2);
-                } else if t < 0.72 {
+                } else if t < 0.94 {
                     self.set_pose(WitchPose::Lift1);
                 } else {
                     self.set_pose(WitchPose::Idle);
                 }
-                self.lift_fraction = 1. - t * t * (3. - 2. * t);
+                // The toe stays at the edge until release, then clears
+                // the rug in a short arc before her turn back home.
+                let retreat = ((t - 0.45) / 0.47).clamp(0., 1.);
+                self.foot_return = retreat * retreat * (3. - 2. * retreat);
+                let release = (t / 0.45).min(1.);
+                self.lift_fraction = 1. - release * release * (3. - 2. * release);
+                if let Some((x, y)) = foot_world_pos {
+                    if !self.drop_triggered {
+                        self.lip = Some((x, y));
+                        output = BroomStepOutput::UpdateLift {
+                            lift_z: self.lift_z_current * self.lift_fraction,
+                            inward_pull_px: self.inward_pull_current * self.lift_fraction,
+                        };
+                    }
+                }
                 if !self.drop_triggered && t >= 0.45 {
                     self.lip = None;
                     self.drop_triggered = true;
@@ -1299,7 +1380,7 @@ impl BroomController {
                     self.icons.clear();
                     self.active_icon_idx = None;
                     self.target_spot = None;
-                    self.facing_right = face_r;
+                    self.face(face_r);
                     self.set_pose(WitchPose::Idle);
                     self.phase = BroomPhase::StandOnRug;
                     self.phase_timer = 0.0;
@@ -1420,6 +1501,91 @@ mod tests {
         }
         c.turn_for_inspection();
         assert!(c.view_yaw.is_none());
+    }
+
+    #[test]
+    fn sweeping_advances_steps_by_travel_and_pauses_for_turns() {
+        let rug = RugScreenRect {
+            left: 800.,
+            top: 100.,
+            width: 400.,
+            height: 450.,
+        };
+        let mut c = BroomController::new();
+        let bounds = (0., 0., 1920., 1080.);
+        c.set_saved_home(Some((110., 360.)), true);
+        c.set_enabled_on_rug(true, rug, bounds, 1.);
+        c.start_sweep_selected(&[sample_icon("book", 205., 355.)], rug, bounds, 1.);
+        let mut sweeping_distance = 0.;
+        let mut turning = false;
+        let dt = 1. / 60.;
+        for _ in 0..1200 {
+            let (x, y, phase, stride) = (c.witch_x, c.witch_y, c.phase, c.stride);
+            c.step(dt, rug, Some((830., 350.)), false);
+            let distance = (c.witch_x - x).hypot(c.witch_y - y);
+            if phase == BroomPhase::SweepIconToRug {
+                assert!(distance <= 0.91 * c.sprite_height_px * dt + 0.001);
+                let predicted = (stride + distance / (STRIDE_HEIGHTS * c.sprite_height_px)).fract();
+                assert!((c.stride - predicted).abs() < 0.00001);
+                sweeping_distance += distance;
+            }
+            if phase == BroomPhase::WalkBackToRug && c.pivot > 0. && c.phase == phase {
+                assert_eq!(distance, 0.);
+                turning = true;
+            }
+            if c.phase == BroomPhase::StandOnRug {
+                break;
+            }
+        }
+        assert!(sweeping_distance > c.sprite_height_px);
+        assert!(turning);
+    }
+
+    #[test]
+    fn shoe_reaches_the_edge_before_the_lift_and_returns_with_the_cloth() {
+        let rug = RugScreenRect {
+            left: 800.,
+            top: 100.,
+            width: 400.,
+            height: 450.,
+        };
+        let mut c = BroomController::new();
+        c.start_sweep_selected(
+            &[sample_icon("book", 205., 355.)],
+            rug,
+            (0., 0., 1920., 1080.),
+            1.,
+        );
+        c.phase = BroomPhase::LiftRugWithFoot;
+        c.witch_x = rug.left - 0.29 * c.sprite_height_px;
+        let step = |c: &mut BroomController| c.step(0.02, rug, Some((800., 355.)), false).0;
+        for _ in 0..5 {
+            assert!(matches!(
+                step(&mut c),
+                BroomStepOutput::UpdateLift { lift_z: 0., .. }
+            ));
+        }
+        while c.phase == BroomPhase::LiftRugWithFoot {
+            step(&mut c);
+        }
+        assert_eq!(c.lip, Some((800., 355.)));
+        c.phase = BroomPhase::LowerFootAndDrop;
+        let mut height = c.lift_z_current;
+        for _ in 0..16 {
+            match step(&mut c) {
+                BroomStepOutput::UpdateLift { lift_z, .. } => {
+                    assert!(lift_z < height);
+                    height = lift_z;
+                }
+                BroomStepOutput::ReleaseLift { .. } => {
+                    assert!(height < 2.);
+                    assert!(c.lip.is_none());
+                    return;
+                }
+                _ => panic!("lost contact before release"),
+            }
+        }
+        panic!("no release");
     }
 
     #[test]

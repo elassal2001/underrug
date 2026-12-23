@@ -21,6 +21,12 @@ const MAX_JOINTS: usize = 128;
 // ---------------------------------------------------------------------------
 type Mat4 = [[f32; 4]; 4];
 
+fn mix_transform(dst: &mut Mat4, target: &Mat4, weight: f32) {
+    for (v, p) in dst.iter_mut().flatten().zip(target.iter().flatten()) {
+        *v += (*p - *v) * weight;
+    }
+}
+
 fn mat4_identity() -> Mat4 {
     [
         [1.0, 0.0, 0.0, 0.0],
@@ -251,6 +257,10 @@ pub struct Witch3dRenderer {
     anim_clock: f32,
     active_clip: Option<usize>,
     hagga: bool,
+    clip_pivot: Option<usize>,
+    legs: [Option<usize>; 8],
+    tool_joints: [Option<usize>; 5],
+    idle_joints: Vec<Mat4>,
     toe: Option<usize>,
     calf: Option<usize>,
     expression: [Option<usize>; 3],
@@ -297,6 +307,10 @@ impl Witch3dRenderer {
                 .find(|n| n.name() == Some(name))
                 .map(|n| n.index())
         };
+        let legs = [
+            "Boot1", "Boot-1", "Calf1", "Calf-1", "Thigh1", "Thigh-1", "Hem1", "Hem-1",
+        ]
+        .map(joint);
         let toe = joint("Boot1");
         let calf = joint("Calf1");
         let expression = ["Eyelids", "Jaw", "Brow"].map(joint);
@@ -831,6 +845,10 @@ impl Witch3dRenderer {
             pipeline_shadow,
             primitives,
             nodes,
+            idle_joints: Vec::new(),
+            clip_pivot: clips.iter().position(|clip| clip.name_lower == "pivot"),
+            legs,
+            tool_joints: ["Broom", "Brush", "StrawEnds", "Hand1", "Hand-1"].map(joint),
             clips,
             clip_idle,
             clip_walk,
@@ -1079,17 +1097,77 @@ impl Witch3dRenderer {
             _ => ctrl.stroke * duration,
         };
         let mut globals = self.sample_globals(desired_clip, clock);
+        // The push and the stride have independent clocks. Overlay the
+        // distance-driven leg cycle without disturbing the hands or contact.
+        if self.hagga
+            && ctrl.view_yaw.is_none()
+            && (desired_clip == self.clip_walk || desired_clip == self.clip_sweep)
+        {
+            if let Some(walk) = self.clip_walk {
+                if self.idle_joints.is_empty() {
+                    self.idle_joints = self.sample_globals(self.clip_idle, 0.);
+                }
+                let resting = &self.idle_joints;
+                let steps = (desired_clip != self.clip_walk).then(|| {
+                    self.sample_globals(Some(walk), ctrl.stride * self.clips[walk].duration)
+                });
+                let weight = ctrl.step_weight;
+                for (i, idx) in self.legs.iter().enumerate() {
+                    let Some(j) = *idx else {
+                        continue;
+                    };
+                    let base = resting[j];
+                    let mut target = steps.as_ref().map_or(globals[j], |frames| frames[j]);
+                    // Foreshorten the step as she moves up/down the screen.
+                    if i < 6 {
+                        target[3][0] = base[3][0] + (target[3][0] - base[3][0]) * ctrl.step_forward;
+                    }
+                    if i >= 6 && desired_clip == self.clip_sweep {
+                        // Keep the loaded sweep's drape and add delayed knee movement.
+                        for k in 0..3 {
+                            globals[j][3][k] += (target[3][k] - base[3][k]) * weight;
+                        }
+                    } else {
+                        globals[j] = base;
+                        mix_transform(&mut globals[j], &target, weight);
+                    }
+                }
+                if desired_clip == self.clip_sweep {
+                    let phase = std::f32::consts::TAU * ctrl.stride;
+                    let rise = weight * 0.011 * phase.sin().powi(2);
+                    for (j, m) in globals.iter_mut().enumerate() {
+                        if !self.legs.contains(&Some(j)) && !self.tool_joints.contains(&Some(j)) {
+                            m[3][1] += rise;
+                        }
+                    }
+                }
+            }
+        }
         // Blend the outgoing skeleton into the new pose during anticipation.
         // Finish before the loaded part of the stroke.
         self.blend = (self.blend + dt / 0.096).min(1.);
         if self.blend < 1. {
             let f = self.blend * self.blend * (3. - 2. * self.blend);
             for (m, old) in globals.iter_mut().zip(&self.transition) {
-                for (v, p) in m.iter_mut().flatten().zip(old.iter().flatten()) {
-                    *v = *p + (*v - *p) * f;
-                }
+                mix_transform(m, old, 1. - f);
             }
         }
+        // Meet at a frontal stance with the broom centered, then transfer
+        // support to the opposite side before the next stride.
+        let pivot = if ctrl.view_yaw.is_none() && self.hagga {
+            ctrl.pivot
+        } else {
+            0.
+        };
+        let turn = (1. - (2. * pivot - 1.).abs()).clamp(0., 1.);
+        let turn = turn * turn * (3. - 2. * turn);
+        if turn > 0. && self.clip_pivot.is_some() {
+            let centered = self.sample_globals(self.clip_pivot, 0.);
+            for (m, center) in globals.iter_mut().zip(centered.iter()) {
+                mix_transform(m, center, turn);
+            }
+        }
+        // Retain the corrected ankle when blending from the lift to rest.
         self.previous_frame.clone_from(&globals);
         let h = target_height_px.max(80.);
         let aspect = self.width as f32 / self.height as f32;
@@ -1101,6 +1179,15 @@ impl Witch3dRenderer {
         let model = if self.hagga {
             let dir = ctrl.direction();
             let t = ctrl.anim_time;
+            // A small nod on interaction leaves both boots and the broom grounded.
+            if pose == WitchPose::Idle && ctrl.poke_bounce > 0. && ctrl.view_yaw.is_none() {
+                let nod = (ctrl.poke_bounce * std::f32::consts::PI).sin() * 0.012;
+                for (j, m) in globals.iter_mut().enumerate() {
+                    if !self.legs.contains(&Some(j)) && !self.tool_joints.contains(&Some(j)) {
+                        m[3][1] -= nod * (m[3][1] - 0.46).max(0.) * 2.;
+                    }
+                }
+            }
             let blink = (1. - ((t % 3.65) - 2.56).abs() / 0.092).max(0.);
             let talking = ctrl
                 .active_speech_animated()
@@ -1119,11 +1206,23 @@ impl Witch3dRenderer {
                     globals[*j][3][1] += dy;
                 }
             }
-            if let (Some((x, y)), Some(j)) = (ctrl.lip, self.toe) {
+            let mut contact = ctrl.lip.map(|(x, y)| {
                 let dx = (x - ctrl.witch_x) * dir / h;
                 let dy = (ctrl.witch_y - y) / h;
-                // Sole follows the projected fabric, independent of the grounded leg.
-                let ankle = [dx - 0.093, dy + 0.006];
+                if ctrl.phase == BroomPhase::SweepUnderRug {
+                    clip = [dx, dy, dir, 1.];
+                }
+                [dx - 0.093, (dy + 0.018).max(0.034)]
+            });
+            if ctrl.foot_return > 0. && pose == WitchPose::Lift1 {
+                let r = ctrl.foot_return;
+                contact = Some([
+                    0.196 - 0.148 * r,
+                    0.034 + 0.032 * (r * std::f32::consts::PI).sin(),
+                ]);
+            }
+            // Sole follows the projected fabric, independent of the grounded leg.
+            if let (Some(ankle), Some(j)) = (contact, self.toe) {
                 if let Some(calf) = self.calf {
                     // The calf's local Y axis runs from knee to ankle.
                     for k in 0..2 {
@@ -1132,35 +1231,17 @@ impl Witch3dRenderer {
                 }
                 globals[j][3][0] = ankle[0];
                 globals[j][3][1] = ankle[1];
-                if ctrl.phase == BroomPhase::SweepUnderRug {
-                    clip = [dx, dy, dir, 1.];
+                self.previous_frame[j] = globals[j];
+                if let Some(calf) = self.calf {
+                    self.previous_frame[calf] = globals[calf];
                 }
             }
-            let idle = pose == WitchPose::Idle;
-            let bob = if idle { ctrl.bob_y / h } else { 0. };
             if ctrl.view_yaw.is_some() {
                 mat4_rot_y(yaw_rad)
             } else {
-                let turn = if matches!(
-                    ctrl.phase,
-                    BroomPhase::WalkToIcon
-                        | BroomPhase::WalkBackToRug
-                        | BroomPhase::ApproachRugEdge
-                        | BroomPhase::StandOnRug
-                ) {
-                    let amount = if dir > 0. {
-                        yaw_rad
-                    } else {
-                        std::f32::consts::PI - yaw_rad
-                    };
-                    -amount * 0.42
-                } else {
-                    0.
-                };
-                mat4_mul(
-                    mat4_translate(0., -bob, 0.),
-                    mat4_mul(mat4_scale(dir, 1., 1.), mat4_rot_y(turn)),
-                )
+                // Breathing belongs to the chest. Never bob both soles off the floor.
+                let side = if pivot > 0.5 { -dir } else { dir };
+                mat4_mul(mat4_scale(side, 1., 1.), mat4_rot_y(-0.68 * turn))
             }
         } else {
             let norm = mat4_mul(
@@ -1202,7 +1283,7 @@ impl Witch3dRenderer {
                     1.0,
                     0.0,
                 ],
-                shadow_offset: [0.16, 0.28, 0.23, 0.0],
+                shadow_offset: [0.13, 0.28, 0.26, 0.0],
                 occlusion: clip,
                 joints: joints_arr,
             };

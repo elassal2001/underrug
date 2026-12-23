@@ -113,29 +113,35 @@ fn fs_witch_3d(in: VertexOut) -> @location(0) vec4<f32> {
     let view_dir = vec3<f32>(0.0, 0.14, 0.99);
     let rim = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 3.0) * 0.18;
 
-    let lighting = 0.28 + 0.58 * wrap + 0.24 * ndotl + fill;
+    let lighting = 0.24 + 0.54 * wrap + 0.26 * ndotl + fill;
     let bounce = vec3<f32>(0.98, 0.92, 0.82) * rim;
-    let lit = mix(col * lighting + bounce, col * (0.57 + 0.42 * lighting) + bounce * 0.28, u.params.x);
+    let lit = mix(col * lighting + bounce, col * (0.37 + 0.60 * lighting) + bounce * 0.16, u.params.x);
     let cl = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(cl * alpha, alpha);
 }
 
 // Projected planar ground shadow cast onto the desktop floor plane matching sun direction
+struct ShadowVertex {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) height: f32,
+};
+
 @vertex
-fn vs_shadow_3d(v: VertexIn) -> @builtin(position) vec4<f32> {
+fn vs_shadow_3d(v: VertexIn) -> ShadowVertex {
     let sp = apply_skin_pos(v.pos, v.joints, v.weights);
     var wp = (u.model * vec4<f32>(sp, 1.0)).xyz;
     let floor_y = u.params.w;
     let h = max(wp.y - floor_y, 0.0);
     wp.x = wp.x + h * u.shadow_offset.x;
     wp.z = wp.z + h * u.shadow_offset.y;
-    wp.y = floor_y - 0.01 - 0.115*h;
+    wp.y = floor_y - 0.002 - 0.085*h;
     wp.z = -1.5;
-    return u.view_proj * vec4<f32>(wp, 1.0);
+    return ShadowVertex(u.view_proj * vec4<f32>(wp, 1.0), h);
 }
 
 @fragment
-fn fs_shadow_3d() -> @location(0) vec4<f32> {
-    let a = u.shadow_offset.z * u.params.z;
+fn fs_shadow_3d(in: ShadowVertex) -> @location(0) vec4<f32> {
+    let falloff = 0.65 * exp(-2.5 * in.height) + 0.85 * exp(-11.0 * in.height) + 0.18;
+    let a = u.shadow_offset.z * u.params.z * falloff;
     return vec4<f32>(0.0, 0.0, 0.0, a);
 }
