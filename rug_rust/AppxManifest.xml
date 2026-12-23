@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap5 rescap">
+
+  <Identity
+    Name="MOHAMEDELASSAL.211991793A4AB"
+    Publisher="CN=CDD2789C-F075-4076-8A1C-118676FE35B6"
+    Version="1.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>تحت السجادة</DisplayName>
+    <PublisherDisplayName>MOHAMED ELASSAL</PublisherDisplayName>
+    <Logo>assets\msix\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="ar" />
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="UnderTheRug"
+      Executable="under_the_rug_rs.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="تحت السجادة"
+        Description="Interactive 3D cloth rug simulation for your Windows desktop"
+        BackgroundColor="transparent"
+        Square150x150Logo="assets\msix\Square150x150Logo.png"
+        Square44x44Logo="assets\msix\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="assets\msix\Wide310x150Logo.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <uap5:Extension
+          Category="windows.startupTask"
+          Executable="under_the_rug_rs.exe"
+          EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask
+            TaskId="UnderTheRugStartup"
+            Enabled="false"
+            DisplayName="تحت السجادة (Under The Rug)" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

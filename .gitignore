@@ -1,0 +1,19 @@
+﻿# Rust build artifacts
+/rug_rust/target/
+
+# OS / Editor junk
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+
+# Secrets, private keys, and Code Signing certificates (NEVER commit)
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.pem
+*.b64
+*.sha256
+release_signing_key*

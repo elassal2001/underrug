@@ -1,0 +1,58 @@
+[package]
+name = "under_the_rug_rs"
+version = "1.0.0"
+edition = "2021"
+default-run = "under_the_rug_rs"
+
+[features]
+default = []
+store-msix = []
+
+[dependencies]
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "import", "names"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+raw-window-handle = "0.6"
+ureq = { version = "2", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+ed25519-dalek = "2"
+getrandom = "0.2"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "ApplicationModel",
+    "Storage",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

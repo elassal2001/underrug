@@ -1,0 +1,132 @@
+// Real-time 3D GLB witch renderer shader (supports both rigged skeletal skinning & static meshes)
+// Lighting matches shader.wgsl top-left studio key light: normalize(-0.34, -0.45, 0.82)
+
+struct WitchUniforms {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+    base_color_factor: vec4<f32>, // RGBA fallback / tint
+    params: vec4<f32>,            // (has_texture, has_skin, opacity, floor_y)
+    shadow_offset: vec4<f32>,     // (sun_dx, sun_dz, shadow_alpha, 0.0)
+    joints: array<mat4x4<f32>, 128>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: WitchUniforms;
+
+@group(1) @binding(0)
+var base_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var base_samp: sampler;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+};
+
+fn apply_skin_pos(pos: vec3<f32>, j: vec4<u32>, w: vec4<f32>) -> vec3<f32> {
+    if (u.params.y < 0.5) {
+        return pos;
+    }
+    let wsum = w.x + w.y + w.z + w.w;
+    if (wsum < 0.001) {
+        return pos;
+    }
+    let nw = w / wsum;
+    let p4 = vec4<f32>(pos, 1.0);
+    let m = u.joints[min(j.x, 127u)] * nw.x
+          + u.joints[min(j.y, 127u)] * nw.y
+          + u.joints[min(j.z, 127u)] * nw.z
+          + u.joints[min(j.w, 127u)] * nw.w;
+    return (m * p4).xyz;
+}
+
+fn apply_skin_norm(nrm: vec3<f32>, j: vec4<u32>, w: vec4<f32>) -> vec3<f32> {
+    if (u.params.y < 0.5) {
+        return nrm;
+    }
+    let wsum = w.x + w.y + w.z + w.w;
+    if (wsum < 0.001) {
+        return nrm;
+    }
+    let nw = w / wsum;
+    let m = u.joints[min(j.x, 127u)] * nw.x
+          + u.joints[min(j.y, 127u)] * nw.y
+          + u.joints[min(j.z, 127u)] * nw.z
+          + u.joints[min(j.w, 127u)] * nw.w;
+    return (m * vec4<f32>(nrm, 0.0)).xyz;
+}
+
+@vertex
+fn vs_witch_3d(v: VertexIn) -> VertexOut {
+    let sp = apply_skin_pos(v.pos, v.joints, v.weights);
+    let sn = apply_skin_norm(v.normal, v.joints, v.weights);
+    let world_pos = u.model * vec4<f32>(sp, 1.0);
+    let world_n = normalize((u.model * vec4<f32>(sn, 0.0)).xyz + vec3<f32>(0.0, 1e-5, 0.0));
+
+    var out: VertexOut;
+    out.clip_pos = u.view_proj * world_pos;
+    out.world_normal = world_n;
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_witch_3d(in: VertexOut) -> @location(0) vec4<f32> {
+    var col = u.base_color_factor.rgb;
+    var alpha = u.base_color_factor.a;
+    if (u.params.x > 0.5) {
+        let tex = textureSample(base_tex, base_samp, in.uv);
+        col = col * tex.rgb;
+        alpha = alpha * tex.a;
+    }
+    alpha = alpha * u.params.z;
+    if (alpha < 0.02) {
+        discard;
+    }
+
+    let n = normalize(in.world_normal);
+    // Studio key light from top-left-front (aligned with the rug shader!)
+    let key_dir = normalize(vec3<f32>(-0.34, 0.62, 0.71));
+    let ndotl = max(dot(n, key_dir), 0.0);
+    let wrap = clamp(dot(n, key_dir) * 0.5 + 0.5, 0.0, 1.0);
+
+    // Subtle warm bounce from the rug floor + soft rim light separating the tarha silhouette
+    let fill_dir = normalize(vec3<f32>(0.45, -0.30, 0.55));
+    let fill = max(dot(n, fill_dir), 0.0) * 0.24;
+    let view_dir = vec3<f32>(0.0, 0.14, 0.99);
+    let rim = pow(1.0 - clamp(dot(n, view_dir), 0.0, 1.0), 3.0) * 0.18;
+
+    let lighting = 0.28 + 0.58 * wrap + 0.24 * ndotl + fill;
+    let lit = col * lighting + vec3<f32>(0.98, 0.92, 0.82) * rim;
+    let cl = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(cl * alpha, alpha);
+}
+
+// Projected planar ground shadow cast onto the desktop floor plane matching sun direction
+@vertex
+fn vs_shadow_3d(v: VertexIn) -> @builtin(position) vec4<f32> {
+    let sp = apply_skin_pos(v.pos, v.joints, v.weights);
+    var wp = (u.model * vec4<f32>(sp, 1.0)).xyz;
+    let floor_y = u.params.w;
+    let h = max(wp.y - floor_y, 0.0);
+    wp.x = wp.x + h * u.shadow_offset.x;
+    wp.z = wp.z + h * u.shadow_offset.y;
+    wp.y = floor_y + 0.002;
+    return u.view_proj * vec4<f32>(wp, 1.0);
+}
+
+@fragment
+fn fs_shadow_3d() -> @location(0) vec4<f32> {
+    let a = u.shadow_offset.z * u.params.z;
+    return vec4<f32>(0.0, 0.0, 0.0, a);
+}
