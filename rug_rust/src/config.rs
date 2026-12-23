@@ -70,7 +70,12 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn config_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
-    Some(PathBuf::from(appdata).join("UnderTheRug").join("settings.cfg"))
+    let filename = if cfg!(feature = "physics-preview") {
+        "settings-physics-v2.cfg"
+    } else {
+        "settings.cfg"
+    };
+    Some(PathBuf::from(appdata).join("UnderTheRug").join(filename))
 }
 
 pub fn load_config() -> SavedConfig {

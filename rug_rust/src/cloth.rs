@@ -76,6 +76,9 @@ pub struct ClothSim {
     pub indices: Vec<u32>,
     classic_indices: Vec<u32>,
     pub vertices: Vec<ClothVertex>,
+    previous_mesh: Vec<ClothVertex>,
+    solved_mesh: Vec<ClothVertex>,
+    mesh_ticks: u32,
     pub fringe_indices: Vec<u32>,
     pub fringe_vertices: Vec<ClothVertex>,
     pub dust_vertices: Vec<DustVertex>,
@@ -224,6 +227,9 @@ impl ClothSim {
             height,
             indices,
             classic_indices,
+            previous_mesh: Vec::new(),
+            solved_mesh: Vec::new(),
+            mesh_ticks: 1,
             vertices,
             fringe_indices,
             fringe_vertices,
@@ -537,7 +543,7 @@ impl ClothSim {
     pub fn end_xpbd_grab(&mut self) {
         let was_grab = self.xpbd.is_grabbing;
         let (gx, gy) = self.xpbd.grab_world_pos();
-        self.xpbd.end_grab();
+        self.xpbd.end_grab(&self.lumps);
         if was_grab {
             self.spawn_realistic_dust(gx, gy, 0.0, 8.0, 7, 0.9);
         }
@@ -1147,7 +1153,7 @@ impl ClothSim {
                     .update_scale_and_angle(self.width, self.height, self.visual_angle(), false);
             }
 
-            self.xpbd.step(raw_dt, &self.lumps);
+            let (ticks, fraction) = self.xpbd.step(raw_dt, &self.lumps);
 
             if self.xpbd.lift_just_counted {
                 self.xpbd.lift_just_counted = false;
@@ -1181,7 +1187,7 @@ impl ClothSim {
                 true
             });
 
-            self.rebuild_mesh();
+            self.present_xpbd(ticks, fraction);
             self.rebuild_dust_vertices();
             return;
         }
@@ -1380,7 +1386,36 @@ impl ClothSim {
         self.rebuild_dust_vertices();
     }
 
+    // Interpolate only the display mesh. Collision and picking always use
+    // solved positions. On faster displays intermediate frames need no
+    // additional solver or shadow pass.
+    fn present_xpbd(&mut self, ticks: u32, fraction: f32) {
+        if self.solved_mesh.is_empty() {
+            self.solved_mesh.clone_from(&self.vertices);
+            self.previous_mesh.clone_from(&self.vertices);
+        }
+        if ticks > 0 {
+            std::mem::swap(&mut self.previous_mesh, &mut self.solved_mesh);
+            self.xpbd.fill_render_mesh(&mut self.solved_mesh, &mut self.indices, &self.lumps);
+            self.mesh_ticks = ticks;
+        }
+        let t = if self.xpbd.is_idle() {
+            // Avoid replaying the last settling frame on the next press.
+            self.previous_mesh.clone_from(&self.solved_mesh);
+            1.0
+        } else {
+            1.0 - (1.0 - fraction) / self.mesh_ticks as f32
+        };
+        for ((out, a), b) in self.vertices.iter_mut().zip(&self.previous_mesh).zip(&self.solved_mesh) {
+            *out = Self::lerp_vertex(a, b, t);
+        }
+        self.rebuild_fringe_mesh();
+    }
+
     fn rebuild_mesh(&mut self) {
+        // A resize, recenter or mode change invalidates both snapshots.
+        self.solved_mesh.clear();
+        self.previous_mesh.clear();
         if self.is_xpbd() {
             self.xpbd
                 .fill_render_mesh(&mut self.vertices, &mut self.indices, &self.lumps);
@@ -1821,6 +1856,36 @@ impl ClothSim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xpbd_interpolates_center_drag_between_solver_ticks() {
+        let mut sim = ClothSim::new(80.0, 74.0, 480.0, 360.0);
+        sim.set_animation_mode(AnimationMode::RealisticCloth);
+        sim.dust_enabled = false;
+        sim.start_xpbd_grab(320.0, 254.0);
+        let mut last = sim.vertices[0].pos[0];
+        for frame in 1..=32 {
+            sim.update_xpbd_grab(320.0 + 3.0 * frame as f32, 254.0);
+            sim.step(1.0 / 120.0);
+            let x = sim.vertices[0].pos[0];
+            if frame > 4 {
+                let advance = x - last;
+                assert!((1.5..4.5).contains(&advance), "frame {frame} moved {advance}px");
+            }
+            last = x;
+        }
+    }
+
+    #[test]
+    fn xpbd_short_flick_before_first_frame_is_not_lost() {
+        let mut sim = ClothSim::new(80.0, 74.0, 480.0, 360.0);
+        sim.set_animation_mode(AnimationMode::RealisticCloth);
+        sim.start_xpbd_grab(320.0, 254.0);
+        sim.update_xpbd_grab(344.0, 254.0);
+        sim.end_xpbd_grab();
+        assert!(sim.active_center().0 > 338.0);
+        assert!(!sim.xpbd.is_grabbing);
+    }
 
     #[test]
     fn fold_normals_and_ao_are_consistent() {

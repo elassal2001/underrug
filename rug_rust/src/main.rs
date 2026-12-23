@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
     SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOWPOS, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WINDOWPOS, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP,
@@ -788,8 +788,22 @@ unsafe fn wnd_proc_inner(
             return LRESULT(0);
         }
 
+        WM_CAPTURECHANGED => {
+            // Another window can take capture without delivering button-up.
+            APP.with(|a| {
+                if let Ok(mut app) = a.try_borrow_mut() {
+                    if let Some(state) = app.as_mut() {
+                        if state.cloth.is_xpbd() && state.cloth.xpbd.is_grabbing {
+                            state.cloth.end_xpbd_grab();
+                            state.needs_render = true;
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             APP.with(|a| {
                 if let Some(state) = a.borrow_mut().as_mut() {
                     state.pending_center_drag = None;
@@ -816,6 +830,8 @@ unsafe fn wnd_proc_inner(
                     }
                 }
             });
+            // ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+            let _ = ReleaseCapture();
             return LRESULT(0);
         }
 
