@@ -17,7 +17,7 @@ mod ui_draw;
 #[cfg(not(feature = "store-msix"))]
 mod updater;
 mod wallpaper;
-mod witch_3d;
+mod hagga_sprite;
 mod witch_overlay;
 mod witch_reactions;
 

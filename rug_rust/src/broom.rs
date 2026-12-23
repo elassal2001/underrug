@@ -3,8 +3,8 @@ use crate::desktop_icons::{
 };
 use crate::witch_reactions::{pick_reaction, ReactionKind};
 
-pub const BROOM_COM_INTERVAL_SEC: f32 = 0.04; // 25 Hz max Shell COM updates
-                                              // Distance per complete left/right cycle in the bundled Walk clip.
+pub const BROOM_COM_INTERVAL_SEC: f32 = 0.025; // 40 Hz max Shell icon-position updates
+                                               // Distance per complete left/right cycle in the bundled Walk clip.
 const STRIDE_HEIGHTS: f32 = 0.64;
 pub const MAX_OVERLAY_DUST: usize = 160;
 
@@ -175,6 +175,14 @@ pub enum BroomStepOutput {
     },
 }
 
+pub fn stroke_extension(phase: f32) -> f32 {
+    let smooth = |v: f32| {
+        let v = v.clamp(0., 1.);
+        v * v * (3. - 2. * v)
+    };
+    smooth((phase - 0.16) / 0.50) - smooth((phase - 0.66) / 0.34)
+}
+
 struct Rng(u32);
 impl Rng {
     fn next_f32(&mut self) -> f32 {
@@ -230,6 +238,7 @@ pub struct BroomController {
     pub sweep_verified: bool,
     // Last sample of the loaded stroke, for continuous collision detection.
     previous_tip: Option<(f32, f32)>,
+    stroke_rise: f32,
     last_tap: f32,
 
     // Dust particles (local to witch window + forwarded GPU requests for rug)
@@ -301,6 +310,7 @@ impl BroomController {
             lift_fraction: 0.0,
             sweep_verified: true,
             previous_tip: None,
+            stroke_rise: 0.,
             last_tap: -1.0,
             overlay_dust: Vec::with_capacity(MAX_OVERLAY_DUST),
             rug_dust_queue: Vec::new(),
@@ -332,14 +342,14 @@ impl BroomController {
         self.idle_chatter_timer = 14.0 + self.rng.range(0.0, 10.0);
     }
 
-    /// Shift-click cycles front, right profile, back, left profile, automatic.
+    /// Shift-click steps through the eight photographic angles, then returns to idle.
     pub fn turn_for_inspection(&mut self) {
         if self.phase != BroomPhase::StandOnRug {
             return;
         }
-        self.view_index = (self.view_index + 1) % 5;
+        self.view_index = (self.view_index + 1) % 9;
         self.view_yaw = (self.view_index != 0)
-            .then_some((self.view_index as f32 - 1.) * std::f32::consts::FRAC_PI_2 - 0.68);
+            .then_some((self.view_index as f32 - 1.) * std::f32::consts::FRAC_PI_4 - 0.68);
         self.speech_text = None;
         self.speech_timer = 0.;
         self.idle_chatter_timer = 10.;
@@ -652,6 +662,7 @@ impl BroomController {
         self.drop_triggered = false;
         self.lip = None;
         self.previous_tip = None;
+        self.stroke_rise = 0.;
         self.sweep_verified = true;
         self.lift_fraction = 0.0;
         self.stroke = 0.0;
@@ -706,20 +717,27 @@ impl BroomController {
         }
     }
 
-    // Matches the contact marker used when baking the GLB. The return arc
-    // clears the floor, so it cannot pull an icon backwards.
+    /// The shared brush contact point for rendering, dust, and icon collision.
     pub fn broom_tip_pos(&self) -> (f32, f32) {
+        self.broom_tip_at(self.stroke)
+    }
+
+    fn broom_tip_at(&self, phase: f32) -> (f32, f32) {
         let under = self.phase == BroomPhase::SweepUnderRug;
-        let (start, end) = if under { (0.012, 0.75) } else { (0.13, 0.56) };
-        let p = self.stroke;
-        let f = ((p - 0.16) / 0.5).clamp(0., 1.);
-        let r = ((p - 0.66) / 0.34).clamp(0., 1.);
-        let smooth = |v: f32| v * v * (3. - 2. * v);
-        let x = start + (end - start) * (smooth(f) - smooth(r));
-        let y = 0.04 + 0.063 * (r * std::f32::consts::PI).sin();
+        let (start, reach, rise) = if under {
+            (-0.14, 0.89, 0.)
+        } else {
+            let steer = (self.stroke_rise.abs() / 0.46).min(1.);
+            let reach = 0.43 - 0.25 * steer;
+            (0.13 + (0.43 - reach) * 0.39, reach, self.stroke_rise)
+        };
+        let progress = stroke_extension(phase);
+        let recovery = ((phase - 0.66) / 0.34).clamp(0., 1.);
+        let x = start + reach * progress;
+        let y = -0.04 + rise * (progress - 0.38) - 0.078 * (recovery * std::f32::consts::PI).sin();
         (
             self.witch_x + self.direction() * x * self.sprite_height_px,
-            self.witch_y - y * self.sprite_height_px,
+            self.witch_y + y * self.sprite_height_px,
         )
     }
 
@@ -749,17 +767,21 @@ impl BroomController {
         if old < 0.23 && p >= 0.23 {
             self.sfx_events.push(BroomSfxEvent::Swish);
         }
-        (p >= 0.16 && old < 0.66 && p > old).then_some((prev, tip))
+        // Sample the last grounded point even if a slow frame spans the
+        // start of recovery. The airborne return has no collision segment.
+        (p >= 0.16 && old < 0.66 && p > old).then(|| (prev, self.broom_tip_at(p.min(0.66))))
     }
 
-    fn contact(a: (f32, f32), b: (f32, f32), ic: &TrackedIcon) -> bool {
-        // Sweep a rounded bristle bundle against the icon's visual bounds.
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let u = (((ic.x - a.0) * dx + (ic.y - a.1) * dy) / (dx * dx + dy * dy).max(0.0001))
-            .clamp(0., 1.);
-        let x = (ic.x - a.0 - u * dx) / 32.;
-        let y = (ic.y - a.1 - u * dy) / 38.;
-        x * x + y * y <= 1.
+    fn contact(a: (f32, f32), b: (f32, f32), ic: &TrackedIcon, height: f32) -> bool {
+        // Continuous intersection with the visible icon expanded by the
+        // photographed bristle tips. The handle never participates.
+        let (rx, ry) = (23. + 0.055 * height, 24. + 0.026 * height);
+        let (dx, dy) = ((b.0 - a.0) / rx, (b.1 - a.1) / ry);
+        let from = ((ic.x - a.0) / rx, (ic.y - a.1) / ry);
+        let along = from.0 * dx + from.1 * dy;
+        let u = (along / (dx * dx + dy * dy).max(0.0001)).clamp(0., 1.);
+        let (x, y) = (from.0 - u * dx, from.1 - u * dy);
+        along > -0.006 && x * x + y * y <= 1.
     }
 
     fn contact_effects(&mut self, dust: bool, x: f32, y: f32, dx: f32, dy: f32) {
@@ -787,18 +809,11 @@ impl BroomController {
         } else {
             dx > 0.
         };
-        let mut dir = if right { 1. } else { -1. };
+        let dir = if right { 1. } else { -1. };
         let reach = 0.31 * self.sprite_height_px;
-        if ic.x - dir * reach < self.desktop_bounds.0 + 24.
-            || ic.x - dir * reach > self.desktop_bounds.2 - 24.
-        {
-            dir = -dir;
-        }
-        (
-            ic.x - dir * reach,
-            ic.y + 0.04 * self.sprite_height_px,
-            dir > 0.,
-        )
+        let stand_x =
+            (ic.x - dir * reach).clamp(self.desktop_bounds.0 + 8., self.desktop_bounds.2 - 8.);
+        (stand_x, ic.y + 0.04 * self.sprite_height_px, right)
     }
 
     pub fn spawn_overlay_dust(&mut self, x: f32, y: f32, dir_x: f32, dir_y: f32, intensity: f32) {
@@ -1103,37 +1118,43 @@ impl BroomController {
                     self.set_pose(WitchPose::Idle);
                     return (output, Vec::new());
                 }
-                // Allow the folder to coast ahead. Catch up at a human pace,
-                // keeping the brush in its own contact / recovery cycle.
+                // Aim the brush itself before contact. On a diagonal push the
+                // straw and the icon both travel along the same diagonal.
+                if self.stroke < 0.12 || self.stroke > 0.90 {
+                    let aim = (dy / (dx.abs() * 0.72 + 46.) * 0.36).clamp(-0.46, 0.46);
+                    self.stroke_rise += (aim - self.stroke_rise) * (dt * 20.).min(1.);
+                }
                 let (mx, my) = (tx - self.witch_x, ty - self.witch_y);
                 let max_step = self.sprite_height_px * 0.91 * dt;
                 let follow = (1. - (-9. * dt).exp()).min(max_step / mx.hypot(my).max(0.01));
                 self.travel(mx * follow, my * follow, dt);
                 self.bob_y = 0.;
                 if let Some((a, b)) = self.advance_stroke(dt, false) {
-                    let mut contact = false;
-                    let speed = ((b.0 - a.0).hypot(b.1 - a.1) / dt).clamp(240., 570.);
+                    let velocity = ((b.0 - a.0) / dt, (b.1 - a.1) / dt);
+                    let speed = velocity.0.hypot(velocity.1);
+                    let heading = (velocity.0 / speed.max(1.), velocity.1 / speed.max(1.));
+                    let mut struck = false;
                     for ic in &mut self.icons {
-                        if ic.staged || !Self::contact(a, b, ic) {
+                        if speed < 18.
+                            || ic.staged
+                            || !Self::contact(a, b, ic, self.sprite_height_px)
+                        {
                             continue;
                         }
-                        let (ux, uy) = (stage_x - ic.x, stage_y - ic.y);
-                        let distance = ux.hypot(uy).max(1.);
-                        let push =
-                            (speed / ic.mass).min(distance * self.floor_friction * 0.96) / distance;
-                        ic.vx = ux * push;
-                        ic.vy = uy * push;
+                        let distance = (stage_x - ic.x).hypot(stage_y - ic.y);
+                        let push = (speed * 0.91 / ic.mass)
+                            .min(540.)
+                            .min(distance * self.floor_friction * 1.10 + 16.);
+                        let closing = push - ic.vx * heading.0 - ic.vy * heading.1;
+                        if closing > 0. {
+                            ic.vx += closing * heading.0;
+                            ic.vy += closing * heading.1;
+                            struck = true;
+                        }
                         ic.touched = true;
-                        contact = true;
                     }
-                    if contact {
-                        self.contact_effects(
-                            dust_enabled,
-                            b.0,
-                            b.1,
-                            dx / dist.max(1.),
-                            dy / dist.max(1.),
-                        );
+                    if struck {
+                        self.contact_effects(dust_enabled, b.0, b.1, heading.0, heading.1);
                     }
                 }
                 if dist <= 20. && self.icons[idx].touched {
@@ -1254,11 +1275,12 @@ impl BroomController {
                     lift_z: self.lift_z_current + wobble,
                     inward_pull_px: self.inward_pull_current + wobble * 0.6,
                 };
-                if let Some((a, b)) = self.advance_stroke(dt, true) {
+                let grounded_segment = self.advance_stroke(dt, true);
+                if let Some((a, b)) = grounded_segment {
                     let mut contact = false;
                     if self.lift_z_current > 24. && foot_world_pos.is_some() {
                         for ic in &mut self.icons {
-                            if !ic.entering && Self::contact(a, b, ic) {
+                            if !ic.entering && Self::contact(a, b, ic, self.sprite_height_px) {
                                 ic.entering = true;
                                 contact = true;
                             }
@@ -1268,7 +1290,7 @@ impl BroomController {
                         self.contact_effects(dust_enabled, b.0, b.1, spot.inward_dx, 0.);
                     }
                 }
-                let tip = self.broom_tip_pos();
+                let tip = grounded_segment.map(|(_, tip)| tip);
                 for ic in &mut self.icons {
                     if !ic.entering || ic.swept_under {
                         continue;
@@ -1282,13 +1304,15 @@ impl BroomController {
                         depth > gate + 8. || depth > (ic.tuck_slot_x - spot.edge_x).abs() - 2.;
                     let goal = if covered {
                         (ic.tuck_slot_x, ic.tuck_slot_y)
-                    } else {
-                        let progress = ((tip.0 - spot.edge_x) * spot.inward_dx + 24.)
+                    } else if let Some(tip) = tip {
+                        let progress = ((tip.0 - spot.edge_x) * spot.inward_dx + 18.)
                             .min((ic.tuck_slot_x - spot.edge_x).abs());
                         (
                             spot.edge_x + spot.inward_dx * progress.max(depth),
-                            spot.edge_y,
+                            ic.y + (tip.1 - ic.y).clamp(-12., 12.) * 0.18,
                         )
+                    } else {
+                        continue;
                     };
                     let (dx, dy) = (goal.0 - ic.x, goal.1 - ic.y);
                     let d = dx.hypot(dy).max(0.01);
@@ -1397,7 +1421,7 @@ impl BroomController {
             }
         }
 
-        // Batch Explorer Shell COM icon position updates <= 25 Hz (flush immediately on drop!)
+        // Batch Explorer Shell COM icon position updates <= 40 Hz (flush immediately on drop!)
         let mut moves = Vec::new();
         let force_flush = matches!(
             output,
@@ -1489,14 +1513,14 @@ mod tests {
     }
 
     #[test]
-    fn shift_click_rotates_four_views_then_resets() {
+    fn shift_click_rotates_eight_views_then_resets() {
         let mut c = BroomController::new();
         c.phase = BroomPhase::StandOnRug;
-        for i in 0..4 {
+        for i in 0..8 {
             c.turn_for_inspection();
             assert_eq!(
                 c.view_yaw,
-                Some(i as f32 * std::f32::consts::FRAC_PI_2 - 0.68)
+                Some(i as f32 * std::f32::consts::FRAC_PI_4 - 0.68)
             );
         }
         c.turn_for_inspection();
@@ -1620,6 +1644,32 @@ mod tests {
     }
 
     #[test]
+    fn returning_brush_leaves_an_icon_in_its_path_untouched() {
+        let rug = RugScreenRect {
+            left: 600.,
+            top: 300.,
+            width: 520.,
+            height: 380.,
+        };
+        let mut controller = BroomController::new();
+        let bounds = (0., 0., 1920., 1080.);
+        controller.start_sweep_selected(&[sample_icon("Return path", 220., 420.)], rug, bounds, 1.);
+        controller.phase = BroomPhase::SweepIconToRug;
+        controller.active_icon_idx = Some(0);
+        controller.stroke = 0.68;
+        (
+            controller.witch_x,
+            controller.witch_y,
+            controller.facing_right,
+        ) = controller.approach(&controller.icons[0], controller.target_spot.unwrap());
+        for _ in 0..12 {
+            controller.step(0.012, rug, None, false);
+            assert_eq!(controller.icons[0].x, 220.);
+            assert!(!controller.icons[0].touched);
+        }
+    }
+
+    #[test]
     fn missing_cloth_does_not_force_icons_into_slots() {
         let rug = RugScreenRect {
             left: 600.,
@@ -1675,6 +1725,13 @@ mod tests {
                             .target_spot
                             .map(|s| (s.edge_x + s.inward_dx * 42., s.edge_y - 4.));
                         let (event, _) = c.step(dt, rug, mouth, false);
+                        if matches!(event, BroomStepOutput::ReleaseLift { .. }) {
+                            assert!(
+                                c.sweep_verified,
+                                "{dir} {scale} {dt} failed to cover {:?}",
+                                c.icons
+                            );
+                        }
                         if let BroomStepOutput::SweepCompleted { swept_count } = event {
                             assert_eq!(swept_count, icons.len());
                             done = true;
