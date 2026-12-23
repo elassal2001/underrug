@@ -48,7 +48,47 @@ struct BBox3 {
     max_z: f32,
 }
 
+// Low-order bending modes for moving an unfolded rug. Towing it shouldn't
+// require solving thousands of self-contact constraints per pointer event.
+#[derive(Default)]
+struct Carry {
+    // Rest center relative to the cursor. Independent of window recentering.
+    offset: [f32; 2],
+    lag: [f32; 2],
+    velocity: [f32; 2],
+    lift: f32,
+}
+
+impl Carry {
+    fn advance(&mut self, delta: [f32; 2], held: bool, dt: f32, size: f32) {
+        let speed = delta[0].hypot(delta[1]) / dt;
+        let wave = (speed / (size * 1.45)).min(1.0);
+        let target_lift = if held { 0.44 + 0.56 * wave } else { 0.0 };
+        self.lift += (target_lift - self.lift) * (1.0 - (-16.0 * dt).exp());
+
+        // Exact damped spring response to a constant input velocity over dt.
+        // Bound tension during jumps without limiting pointer travel.
+        let gain = (size * 1.45 / speed.max(1.0)).min(1.0) * 0.074 / dt;
+        let (s, c) = (18.0 * dt).sin_cos();
+        let decay = (-15.0 * dt).exp();
+        for (axis, d) in delta.into_iter().enumerate() {
+            let target = d * gain;
+            let x = self.lag[axis] - target;
+            let v = self.velocity[axis];
+            self.lag[axis] = target + decay * (x * c + (v + 15.0 * x) * s / 18.0);
+            self.velocity[axis] = decay * (v * c - (549.0 * x + 15.0 * v) * s / 18.0);
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.lift < 0.001
+            && self.lag.iter().all(|d| d.abs() < 0.04)
+            && self.velocity.iter().all(|v| v.abs() < 0.6)
+    }
+}
+
 pub struct XpbdCloth {
+    carry: Option<Carry>,
     pub x: Vec<f32>,
     pub y: Vec<f32>,
     pub z: Vec<f32>,
@@ -368,6 +408,7 @@ impl XpbdCloth {
         let max_edges = (XPBD_COLS - 1) * XPBD_ROWS + XPBD_COLS * (XPBD_ROWS - 1);
 
         let mut sim = Self {
+            carry: None,
             x: vec![0.0; XPBD_COUNT],
             y: vec![0.0; XPBD_COUNT],
             z: vec![0.0; XPBD_COUNT],
@@ -476,7 +517,7 @@ impl XpbdCloth {
     fn carpet_thickness(&self) -> f32 {
         let scale_ratio = (self.width.max(self.height) / 540.0).clamp(0.55, 2.0);
         let spacing = self.cell_spacing();
-        (8.6 * scale_ratio.powf(0.50)).clamp(6.0, spacing * 0.86)
+        (8.6 * scale_ratio.sqrt()).max(6.0).min(spacing * 0.86)
     }
 
     #[inline]
@@ -675,6 +716,7 @@ impl XpbdCloth {
         self.center_x = center_x;
         self.center_y = center_y;
         self.angle = angle;
+        self.carry = None;
         self.remainder = 0.0;
         self.is_grabbing = false;
         self.is_flattening = false;
@@ -716,6 +758,7 @@ impl XpbdCloth {
         let (cx, cy) = self.current_centroid();
 
         if (sx - 1.0).abs() > 1e-4 || (sy - 1.0).abs() > 1e-4 || d_ang.abs() > 1e-5 {
+            self.carry = None;
             let (s_old, c_old) = self.angle.sin_cos();
             let (s_new, c_new) = angle.sin_cos();
             for i in 0..XPBD_COUNT {
@@ -804,6 +847,7 @@ impl XpbdCloth {
 
     pub fn is_idle(&self) -> bool {
         if self.is_grabbing
+            || self.carry.is_some()
             || self.scripted_lift_active
             || self.is_flattening
             || self.iron_strength > 0.01
@@ -954,9 +998,9 @@ impl XpbdCloth {
         let flat_wx = cx + self.rest_local_x[gc_idx] * ang_c - self.rest_local_y[gc_idx] * ang_s;
         let flat_wy = cy + self.rest_local_x[gc_idx] * ang_s + self.rest_local_y[gc_idx] * ang_c;
         let disp_from_flat = (self.x[gc_idx] - flat_wx).hypot(self.y[gc_idx] - flat_wy);
-        let started_folded = self.norm_z[gc_idx] < 0.65
+        let started_folded = self.carry.is_none() && (self.norm_z[gc_idx] < 0.65
             || self.z[gc_idx] > self.floor_z_cache[gc_idx] + self.carpet_thickness() * 0.45
-            || disp_from_flat > self.cell_spacing() * 1.35;
+            || disp_from_flat > self.cell_spacing() * 1.35);
         self.grab_started_folded = started_folded;
 
         let is_interior = edge_dist > 0.20 && !started_folded;
@@ -964,6 +1008,22 @@ impl XpbdCloth {
             return true;
         }
         self.grab_is_interior = is_interior;
+        // Preserve genuine folds, creases and stacked layers in the full solver.
+        self.carry = if is_interior && self.carry.is_some() {
+            // Re-grabbing during release should not mistake the moving crest for a fold.
+            let mut carry = self.carry.take().unwrap();
+            carry.offset[0] += self.pointer[0] - px;
+            carry.offset[1] += self.pointer[1] - py;
+            Some(carry)
+        } else if is_interior && self.max_fold_ratio() < 0.035
+            && (0..XPBD_COUNT).all(|i| {
+                self.norm_z[i] > 0.75 && self.z[i] < self.floor_z_cache[i] + 5.0
+            })
+        {
+            Some(Carry { offset: [cx - px, cy - py], ..Carry::default() })
+        } else {
+            None
+        };
 
         let radius_cells = if edge_dist < 0.10 {
             3.0f32
@@ -1003,7 +1063,7 @@ impl XpbdCloth {
         self.pick_offset = [sx - px, sy - py];
         self.grab_start_z = self.z[gc_idx];
         self.is_grabbing = true;
-        self.grab_moved = false;
+        self.grab_moved = self.carry.as_ref().is_some_and(|c| !c.settled());
         self.grab_pulling_outward = false;
         self.grab_idx = gc_idx;
         self.grab_start_x = self.x[gc_idx];
@@ -1085,7 +1145,16 @@ impl XpbdCloth {
         if !self.is_grabbing {
             return;
         }
-        if !self.is_grabbing {
+        if self.carry.is_some() {
+            if self.pointer != self.previous_pointer {
+                self.step_carry(TICK, lumps);
+            }
+            self.is_grabbing = false;
+            self.grab_weights.clear();
+            self.grab_in_cluster.fill(false);
+            if !self.grab_moved {
+                self.carry = None;
+            }
             return;
         }
         // A quick flick can start and finish between physics ticks.
@@ -1095,6 +1164,7 @@ impl XpbdCloth {
             self.step_tick(TICK, lumps);
             self.remainder = 0.0;
         }
+        let moved = self.grab_moved;
         // Cap the impulse retained by the pin, leaving the rest of the
         // wave free to roll out under gravity and inter-layer friction.
         for &(i, weight) in &self.grab_weights {
@@ -1115,7 +1185,7 @@ impl XpbdCloth {
 
         // A small turned-over lip is a real fold even when the corners
         // barely moved. Only iron out tiny dents left by a nudge.
-        if self.grab_moved
+        if moved
             && !self.grab_started_folded
             && self.max_fold_ratio() < 0.04
             && self.norm_z.iter().all(|&nz| nz > 0.0)
@@ -1188,6 +1258,7 @@ impl XpbdCloth {
         self.scripted_target_x = self.x[best_idx];
         self.scripted_target_y = self.y[best_idx];
         self.scripted_target_z = self.z[best_idx];
+        self.carry = None;
         self.scripted_lift_active = true;
     }
 
@@ -1221,6 +1292,7 @@ impl XpbdCloth {
     }
 
     pub fn flatten(&mut self) {
+        self.carry = None;
         self.scripted_lift_active = false;
         self.scripted_weights.clear();
         self.is_grabbing = false;
@@ -1286,6 +1358,73 @@ impl XpbdCloth {
         sup
     }
 
+    pub fn carrying(&self) -> bool {
+        self.carry.is_some()
+    }
+
+    fn step_carry(&mut self, dt: f32, lumps: &[Lump]) {
+        let [px, py] = self.pointer;
+        let delta = [px - self.previous_pointer[0], py - self.previous_pointer[1]];
+        self.previous_pointer = self.pointer;
+        self.grab_moved |= delta[0] != 0.0 || delta[1] != 0.0;
+        if !self.grab_moved {
+            return;
+        }
+        let size = self.width.min(self.height);
+        let carry = self.carry.as_mut().unwrap();
+        carry.advance(delta, self.is_grabbing, dt, size);
+        let [ox, oy] = carry.offset;
+        let cx = px + ox;
+        let cy = py + oy;
+        if !self.is_grabbing && carry.settled() {
+            self.reset_flat(cx, cy, self.angle, lumps);
+            return;
+        }
+
+        let [lx, ly] = carry.lag;
+        let tension = lx.hypot(ly);
+        let weight = (tension / (size * 0.09)).min(1.0);
+        let (s, c) = self.angle.sin_cos();
+        // Pulling away from the center applies torque around the grip.
+        let twist = ((ox * ly - oy * lx) * 4.6 / (size * size)).clamp(-0.16, 0.16);
+        let (st, ct) = twist.sin_cos();
+        let dir_x = lx / tension.max(0.1);
+        let dir_y = ly / tension.max(0.1);
+        let inv = 1.0 / size;
+        // Project the apex back under the cursor even as it rises.
+        let lift = size * 0.105 * carry.lift;
+        let (pin_x, pin_y) = Self::unproject_screen_xy(px, py, lift, cx, cy);
+        for i in 0..XPBD_COUNT {
+            let rx = self.rest_local_x[i];
+            let ry = self.rest_local_y[i];
+            let dx = ox + rx * c - ry * s;
+            let dy = oy + rx * s + ry * c;
+            let d2 = (dx * dx + dy * dy) * inv * inv;
+            let rim = (d2 * 1.65).min(1.0);
+            let along = (dx * dir_x + dy * dir_y) * inv;
+            // The leading side compresses and rolls up. The other side
+            // stays taut and follows the hand with a smaller delay.
+            let slack = rim * (0.58 + 0.58 * along).clamp(0.16, 1.0);
+            let dome = (1.0 - 3.2 * d2).max(0.0);
+            let x = px + (pin_x - px) * dome + dx * ct - dy * st - lx * slack;
+            let y = py + (pin_y - py) * dome + dx * st + dy * ct - ly * slack;
+            let ridge = (1.0 - 22.0 * (along - 0.36).powi(2)).max(0.0);
+            let edge = (2.0 * rx / self.width).powi(4) + (2.0 * ry / self.height).powi(4);
+            let height = lift * dome * dome
+                + size * weight * (0.076 * ridge * ridge + 0.046 * edge * rim);
+            let floor = Self::eval_floor_z(x, y, lumps);
+            self.x[i] = x;
+            self.y[i] = y;
+            self.z[i] = floor.max(height);
+            self.floor_z_cache[i] = floor;
+            self.vx[i] = 0.0;
+            self.vy[i] = 0.0;
+            self.vz[i] = 0.0;
+        }
+        self.vx[self.grab_idx] = delta[0] / dt;
+        self.vy[self.grab_idx] = delta[1] / dt;
+    }
+
     // Number of completed ticks and fractional progress to the next tick.
     pub fn step(&mut self, raw_dt: f32, lumps: &[Lump]) -> (u32, f32) {
         // Bound catch-up after a pause. Interpolate input at tick boundaries
@@ -1293,8 +1432,14 @@ impl XpbdCloth {
         if !raw_dt.is_finite() || raw_dt <= 0.0 {
             return (0, self.remainder / TICK);
         }
+        if self.carry.is_some() {
+            self.step_carry(raw_dt.clamp(0.001, 0.05), lumps);
+            return (1, 1.0);
+        }
         let mut ticks = 0;
-        let elapsed = raw_dt.min(2.0 * TICK);
+        // Do not double the solver workload when a frame already missed
+        // the 30 Hz budget. Always sample the latest pointer on recovery.
+        let elapsed = if raw_dt > 2.1 * TICK { TICK } else { raw_dt.min(2.0 * TICK) };
         self.remainder += elapsed;
         while self.remainder >= TICK {
             self.remainder -= TICK;
@@ -2665,7 +2810,7 @@ impl XpbdCloth {
         // 3. Fast spatial-hash ray self-shadowing + concave-valley-only crease AO
         let max_z_any = self.z.iter().copied().fold(0.0f32, f32::max);
         let cell_spacing = self.cell_spacing();
-        if max_z_any < 2.5 {
+        if max_z_any < 2.5 || self.carry.is_some() {
             self.ao_smooth.fill(0.0);
         } else {
             let hash_cell = (cell_spacing * 1.9).max(12.0);

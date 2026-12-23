@@ -1557,7 +1557,7 @@ unsafe fn paint_settings_tab(buf: &mut [u8], mdc: HDC, state: &SettingsState) {
 
     draw_label(
         mdc,
-        if cfg!(feature = "physics-preview") { "حركة السجادة V2" } else { "نمط حركة السجادة" },
+        if cfg!(feature = "physics-preview") { "حركة السجادة V3" } else { "نمط حركة السجادة" },
         rr(304, 498, tp.right - 24, 530),
         12,
         600,

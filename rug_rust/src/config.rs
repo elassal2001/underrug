@@ -71,7 +71,7 @@ fn wide(s: &str) -> Vec<u16> {
 fn config_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     let filename = if cfg!(feature = "physics-preview") {
-        "settings-physics-v2.cfg"
+        "settings-motion-v3.cfg"
     } else {
         "settings.cfg"
     };

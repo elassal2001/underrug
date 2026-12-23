@@ -662,7 +662,6 @@ impl ClothSim {
     }
 
     /// Tight active vertical pixel band [y0, y1) covering deformed cloth, perspective, fringes, soft shadow & dust.
-    #[allow(dead_code)]
     pub fn active_render_y_band(&self, win_h: u32) -> (u32, u32) {
         if win_h == 0 {
             return (0, 0);
@@ -670,17 +669,23 @@ impl ClothSim {
         if !self.is_xpbd() {
             return (0, win_h);
         }
-        let mut min_y = self.xpbd.proj_bounds[1];
-        let mut max_y = self.xpbd.proj_bounds[3];
-        if !min_y.is_finite() || !max_y.is_finite() || max_y < min_y {
-            return (0, win_h);
+        // Include the interpolated surface and projected mesh shadow using
+        // the same projection as shader.wgsl, plus room for the blur kernel.
+        let (_, cy) = self.active_center();
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for v in self.vertices.iter().chain(&self.fringe_vertices) {
+            let [_, y, z] = v.pos;
+            let visible = y + ((y - cy) * 0.00042 - 0.24) * z;
+            min_y = min_y.min(visible).min(y);
+            max_y = max_y.max(visible).max(y + 5.0 + 0.36 * z);
         }
         for dv in &self.dust_vertices {
             min_y = min_y.min(dv.pos[1]);
             max_y = max_y.max(dv.pos[1]);
         }
-        let y0 = (min_y - 128.0).floor().max(0.0) as u32;
-        let y1 = ((max_y + 152.0).ceil().max(1.0) as u32).min(win_h);
+        let y0 = (min_y - 32.0).floor().max(0.0) as u32;
+        let y1 = ((max_y + 32.0).ceil() as u32).min(win_h);
         if y0 >= y1 {
             (0, win_h)
         } else {
@@ -1153,6 +1158,7 @@ impl ClothSim {
                     .update_scale_and_angle(self.width, self.height, self.visual_angle(), false);
             }
 
+            let carrying = self.xpbd.carrying();
             let (ticks, fraction) = self.xpbd.step(raw_dt, &self.lumps);
 
             if self.xpbd.lift_just_counted {
@@ -1187,7 +1193,12 @@ impl ClothSim {
                 true
             });
 
-            self.present_xpbd(ticks, fraction);
+            if carrying {
+                // The carry spring is sampled at display rate, with no queued tick.
+                self.rebuild_mesh();
+            } else {
+                self.present_xpbd(ticks, fraction);
+            }
             self.rebuild_dust_vertices();
             return;
         }
@@ -1858,7 +1869,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xpbd_interpolates_center_drag_between_solver_ticks() {
+    fn xpbd_carry_tracks_hand_bends_edges_then_lands() {
+        for hz in [30, 60, 120] {
+            let mut sim = ClothSim::new(100.0, 100.0, 480.0, 360.0);
+            sim.set_animation_mode(AnimationMode::RealisticCloth);
+            sim.dust_enabled = false;
+            sim.start_xpbd_grab(340.0, 280.0);
+            assert!(sim.xpbd.carrying());
+            for frame in 1..=hz / 2 {
+                let dx = 360.0 * frame as f32 / hz as f32;
+                sim.update_xpbd_grab(340.0 + dx, 280.0);
+                sim.step(1.0 / hz as f32);
+            }
+            let corner = sim.vertices[0].pos;
+            let grip = sim.vertices[XPBD_ROWS / 2 * XPBD_COLS + XPBD_COLS / 2].pos;
+            assert!(grip[2] > 20.0 && grip[2] > corner[2]);
+            assert!((grip[0] - 525.0).abs() < 2.0, "grip slipped at {hz}Hz");
+            assert!((grip[1] - 0.24 * grip[2] - 280.0).abs() < 2.0);
+            assert!(corner[0] < 276.0, "expected corner to trail at {hz}Hz");
+            sim.end_xpbd_grab();
+            assert!(!sim.is_idle());
+            for _ in 0..hz {
+                sim.step(1.0 / hz as f32);
+            }
+            assert!(sim.is_idle());
+            assert!((sim.vertices[0].pos[0] - 280.0).abs() < 0.2);
+            assert!(sim.vertices.iter().all(|v| v.pos[2] < 2.0));
+        }
+    }
+
+    #[test]
+    fn xpbd_small_rug_regrab_and_window_shift_preserve_carry() {
+        let mut sim = ClothSim::new(150.0, 150.0, 240.0, 180.0);
+        sim.set_animation_mode(AnimationMode::RealisticCloth);
+        sim.start_xpbd_grab(270.0, 240.0);
+        sim.update_xpbd_grab(460.0, 280.0);
+        sim.step(0.016);
+        sim.shift_window_space(190.0, 40.0);
+        sim.end_xpbd_grab();
+        sim.step(0.016);
+        sim.start_xpbd_grab(270.0, 240.0);
+        assert!(sim.xpbd.carrying());
+        sim.update_xpbd_grab(275.0, 240.0);
+        sim.step(0.016);
+        assert!((sim.active_center().0 - 275.0).abs() < 15.0);
+        sim.end_xpbd_grab();
+        sim.flatten();
+        assert!(!sim.xpbd.carrying());
+        for _ in 0..60 {
+            sim.step(0.016);
+        }
+        sim.start_xpbd_grab(159.0, 154.0);
+        assert!(sim.xpbd.is_grabbing && !sim.xpbd.carrying());
+    }
+
+    #[test]
+    fn xpbd_readback_band_includes_surface_and_shadow_after_move() {
+        let mut sim = ClothSim::new(200.0, 200.0, 480.0, 360.0);
+        sim.set_animation_mode(AnimationMode::RealisticCloth);
+        sim.dust_enabled = false;
+        sim.start_xpbd_grab(440.0, 380.0);
+        sim.update_xpbd_grab(462.0, 555.0);
+        sim.step(0.016);
+        let (top, bottom) = sim.active_render_y_band(1000);
+        assert!(bottom - top < 600);
+        let (_, cy) = sim.active_center();
+        for v in sim.vertices.iter().chain(&sim.fringe_vertices) {
+            let [_, y, z] = v.pos;
+            let visible = y + ((y - cy) * 0.00042 - 0.24) * z;
+            assert!(visible >= top as f32 && visible < bottom as f32);
+            assert!(y + 5.0 + z * 0.36 < bottom as f32);
+        }
+    }
+
+    #[test]
+    fn xpbd_center_drag_advances_every_display_frame() {
         let mut sim = ClothSim::new(80.0, 74.0, 480.0, 360.0);
         sim.set_animation_mode(AnimationMode::RealisticCloth);
         sim.dust_enabled = false;

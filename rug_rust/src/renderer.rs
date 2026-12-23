@@ -62,6 +62,13 @@ struct Uniforms {
     anim_info: [f32; 4],
 }
 
+struct PendingFrame {
+    submission: wgpu::SubmissionIndex,
+    alternate: bool,
+    origin: (i32, i32),
+    band: (u32, u32),
+}
+
 pub struct RugRenderer {
     hwnd: HWND,
     width: u32,
@@ -77,7 +84,7 @@ pub struct RugRenderer {
     readback_buffer: wgpu::Buffer,
     readback_alt: wgpu::Buffer,
     write_alt: bool,
-    pending: Option<(wgpu::SubmissionIndex, bool, i32, i32)>,
+    pending: Option<PendingFrame>,
 
     shadow_w: u32,
     shadow_h: u32,
@@ -135,7 +142,7 @@ impl RugRenderer {
         // Prefer fastest GPU adapter during active dragging (0% GPU/0 frames rendered when idle!),
         // falling back seamlessly to integrated GPU or Windows WARP CPU software renderer.
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
@@ -1526,6 +1533,7 @@ impl RugRenderer {
                 occlusion_query_set: None,
             });
 
+            rpass.set_scissor_rect(0, copy_y0, self.width, copy_y1 - copy_y0);
             if is_xpbd {
                 // Pass 1: Vertical blur + crisp contact AO composite
                 rpass.set_pipeline(&self.shadow_composite_pipeline);
@@ -1603,51 +1611,39 @@ impl RugRenderer {
     }
 
     pub fn render(&mut self, cloth: &ClothSim, win_x: i32, win_y: i32) {
-        let rows = self.height;
-        let cur_alt = self.write_alt;
-        let sub_idx = self.encode_frame(cloth, true, 0, rows, cur_alt);
-        self.write_alt = !self.write_alt;
-
-        // Pipelined presentation: while the animation runs (without window-origin jumps), present the
-        // PREVIOUS frame (already finishing on the GPU in parallel with CPU physics), overlapping GPU & CPU work.
-        // When idle or when window position changed, present the current frame synchronously.
-        let win_moved = self
-            .pending
-            .as_ref()
-            .map_or(false, |&(_, _, px, py)| px != win_x || py != win_y);
-        if !cloth.is_idle() && !win_moved && self.pending.is_none() {
-            self.pending = Some((sub_idx, cur_alt, win_x, win_y));
-            return;
-        }
-
-        let sync = cloth.is_idle() || win_moved || self.pending.is_none();
-        let (present_alt, pwx, pwy, wait_idx) = if sync {
+        // The two readback buffers may contain different rows. Keep each
+        // range with its submission, including across window recentering.
+        let band = cloth.active_render_y_band(self.height);
+        let alternate = self.write_alt;
+        let submission = self.encode_frame(cloth, true, band.0, band.1, alternate);
+        self.write_alt = !alternate;
+        let current = PendingFrame { submission, alternate, origin: (win_x, win_y), band };
+        let moved = self.pending.as_ref().is_some_and(|p| p.origin != current.origin);
+        let frame = if cloth.is_idle() || moved {
             self.pending = None;
-            (cur_alt, win_x, win_y, None)
+            current
+        } else if let Some(previous) = self.pending.replace(current) {
+            previous
         } else {
-            let (pi, palt, px, py) = self.pending.take().unwrap();
-            self.pending = Some((sub_idx, cur_alt, win_x, win_y));
-            (palt, px, py, Some(pi))
+            return;
         };
-
-        let buf = if present_alt { &self.readback_alt } else { &self.readback_buffer };
+        let (pwx, pwy) = frame.origin;
+        let (y0, y1) = frame.band;
+        let rows = y1 - y0;
+        let buf = if frame.alternate { &self.readback_alt } else { &self.readback_buffer };
         let map_bytes = (rows as u64) * (self.padded_bytes_per_row as u64);
         let slice = buf.slice(0..map_bytes);
-        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ready_cb = ready.clone();
-        slice.map_async(wgpu::MapMode::Read, move |_| {
-            ready_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
         });
-        match wait_idx {
-            Some(i) => {
-                self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(i));
-                while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.device.poll(wgpu::Maintain::Wait);
-                }
-            }
-            None => {
-                self.device.poll(wgpu::Maintain::Wait);
-            }
+        self.device.poll(wgpu::Maintain::WaitForSubmissionIndex(frame.submission));
+        let result = receiver.try_recv().or_else(|_| {
+            self.device.poll(wgpu::Maintain::Wait);
+            receiver.try_recv()
+        });
+        if !matches!(result, Ok(Ok(()))) {
+            return;
         }
 
         {
@@ -1655,9 +1651,25 @@ impl RugRenderer {
             let row_bytes = (self.width * 4) as usize;
             let padded = self.padded_bytes_per_row as usize;
             unsafe {
+                // Clear only rows vacated since the last presented frame.
+                // All band bounds are clamped to the DIB height.
+                for (start, end) in [
+                    (self.prev_dirty_y0, self.prev_dirty_y1.min(y0)),
+                    (self.prev_dirty_y0.max(y1), self.prev_dirty_y1),
+                ] {
+                    if start < end {
+                        std::ptr::write_bytes(
+                            self.dib_bits.add(start as usize * row_bytes),
+                            0,
+                            (end - start) as usize * row_bytes,
+                        );
+                    }
+                }
+                self.prev_dirty_y0 = y0;
+                self.prev_dirty_y1 = y1;
                 for r in 0..(rows as usize) {
                     let src = mapped.as_ptr().add(r * padded);
-                    let dst = self.dib_bits.add(r * row_bytes);
+                    let dst = self.dib_bits.add((y0 as usize + r) * row_bytes);
                     std::ptr::copy_nonoverlapping(src, dst, row_bytes);
                 }
             }
