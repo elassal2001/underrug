@@ -461,7 +461,7 @@ impl XpbdCloth {
     fn carpet_thickness(&self) -> f32 {
         let scale_ratio = (self.width.max(self.height) / 540.0).clamp(0.55, 2.0);
         let spacing = self.cell_spacing();
-        (8.6 * scale_ratio.powf(0.50)).clamp(6.0, spacing * 0.86)
+        (8.6 * scale_ratio.powf(0.50)).max(6.0).min(spacing * 0.86)
     }
 
     #[inline]

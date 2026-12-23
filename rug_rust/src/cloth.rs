@@ -2629,6 +2629,18 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rug_can_lift_without_inverted_thickness_limits() {
+        let mut sim = ClothSim::new(567., 63., 331., 413.);
+        sim.set_animation_mode(AnimationMode::RealisticCloth);
+        sim.start_scripted_lift(567., 365., 1., 0.);
+        sim.update_scripted_lift(44., 42.);
+        for _ in 0..16 {
+            sim.step(1. / 30.);
+        }
+        assert!(sim.vertices.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+    }
+
+    #[test]
     fn xpbd_scripted_foot_lift_at_scale_155_is_finite_and_visible() {
         let mut sim = ClothSim::new(320.0, 320.0, 1080.0, 810.0);
         sim.set_animation_mode(AnimationMode::RealisticCloth);
